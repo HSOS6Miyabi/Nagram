@@ -200,11 +200,17 @@ public class NekoConfig {
     public static ConfigItem mapDriftingFixForGoogleMaps = addConfig("mapDriftingFixForGoogleMaps", configTypeBool, true);
 
     // priv branch changes
-    public static ConfigItem localPremium = addConfig("localPremium", configTypeBool, false);
+    public static final ConfigItem localPremium = new ConfigItem("localPremium", configTypeBool, false) {
+        @Override
+        public boolean Bool() {
+            return false;
+        }
+    };
 
     public static ConfigItem localeToDBC = addConfig("LocaleToDBC", configTypeBool, false);
 
     static {
+        localPremium.value = false;
         loadConfig(false);
         checkMigrate(false);
     }

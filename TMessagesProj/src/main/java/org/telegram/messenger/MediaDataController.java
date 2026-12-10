@@ -654,6 +654,9 @@ public class MediaDataController extends BaseController {
     }
 
     public void loadPremiumPromo(boolean cache) {
+        if (getMessagesController().premiumFeaturesBlocked()) {
+            return;
+        }
         isLoadingPremiumPromo = true;
         if (cache) {
             getMessagesStorage().getStorageQueue().postRunnable(() -> {

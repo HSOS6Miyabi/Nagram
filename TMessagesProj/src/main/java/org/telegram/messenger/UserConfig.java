@@ -25,7 +25,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
-import tw.nekomimi.nekogram.NekoConfig;
 import tw.nekomimi.nekogram.helpers.remote.ExtendedHelper;
 
 public class UserConfig extends BaseController {
@@ -631,11 +630,7 @@ public class UserConfig extends BaseController {
     }
 
     public boolean isPremium() {
-        TLRPC.User user = currentUser;
-        if (user == null) {
-            return false;
-        }
-        return user.premium || NekoConfig.localPremium.Bool();
+        return false;
     }
 
     public Long getEmojiStatus() {

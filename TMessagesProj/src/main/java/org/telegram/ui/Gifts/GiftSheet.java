@@ -1058,6 +1058,9 @@ public class GiftSheet extends BottomSheetWithRecyclerListView implements Notifi
 
     private void updatePremiumTiers() {
         premiumTiers.clear();
+        if (MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
+            return;
+        }
         if (premiumTiers.isEmpty() && options != null && !options.isEmpty()) {
             List<QueryProductDetailsParams.Product> products = new ArrayList<>();
             long pricePerMonthMax = 0;
@@ -1151,7 +1154,7 @@ public class GiftSheet extends BottomSheetWithRecyclerListView implements Notifi
         tabsShown = false;
         premiumShown = false;
         boolean pushedTopView = false;
-        if (!self && dialogId >= 0 && !(userSettings != null && userSettings.disallow_premium_gifts)) {
+        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked() && !self && dialogId >= 0 && !(userSettings != null && userSettings.disallow_premium_gifts)) {
             items.add(UItem.asCustom(topView));
             pushedTopView = true;
             premiumShown = true;

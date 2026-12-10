@@ -140,7 +140,9 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
         this.giftTier = gift;
         this.gift = stargift;
         dummyCell = new PremiumFeatureCell(getContext());
-        PremiumPreviewFragment.fillPremiumFeaturesList(premiumFeatures, currentAccount, false);
+        if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
+            PremiumPreviewFragment.fillPremiumFeaturesList(premiumFeatures, currentAccount, false);
+        }
 
         if (UserConfig.getInstance(currentAccount).isPremium()) {
             buttonContainer.setVisibility(View.GONE);
@@ -167,8 +169,10 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
             onAdditionItemClicked(view);
         });
 
-        MediaDataController.getInstance(currentAccount).preloadPremiumPreviewStickers();
-        PremiumPreviewFragment.sentShowScreenStat("profile");
+        if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
+            MediaDataController.getInstance(currentAccount).preloadPremiumPreviewStickers();
+            PremiumPreviewFragment.sentShowScreenStat("profile");
+        }
 
         fireworksOverlay = new FireworksOverlay(getContext());
         container.addView(fireworksOverlay, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
@@ -187,7 +191,7 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
         rowCount += premiumFeatures.size();
         featuresEndRow = rowCount;
         sectionRow = rowCount++;
-        if (!UserConfig.getInstance(currentAccount).isPremium() && true) {
+        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked() && !UserConfig.getInstance(currentAccount).isPremium()) {
             buttonRow = rowCount++;
         }
     }
@@ -242,7 +246,7 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
         buttonDivider.getLayoutParams().height = 1;
         AndroidUtilities.updateViewVisibilityAnimated(buttonDivider, true, 1f, false);
 
-        if (!UserConfig.getInstance(currentAccount).isPremium() && needDefaultPremiumBtn()) {
+        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked() && !UserConfig.getInstance(currentAccount).isPremium() && needDefaultPremiumBtn()) {
             buttonContainer.addView(premiumButtonView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.CENTER_VERTICAL, 16, 0, 16, 0));
             ThemeBind.backgroundColor(buttonContainer, Theme.key_dialogBackground, resourcesProvider);
             containerView.addView(buttonContainer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 68, Gravity.BOTTOM));
@@ -718,8 +722,15 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
         totalGradientHeight = yOffset;
     }
 
+    public boolean canShowPreview() {
+        return getClass() != PremiumPreviewBottomSheet.class || gift != null || isEmojiStatus || !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked();
+    }
+
     @Override
     public void show() {
+        if (!canShowPreview()) {
+            return;
+        }
         super.show();
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4);
         if (animateConfetti) {

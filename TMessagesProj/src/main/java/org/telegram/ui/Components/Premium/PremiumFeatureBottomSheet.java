@@ -40,6 +40,7 @@ import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.SvgHelper;
+import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.UserConfig;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -583,8 +584,15 @@ public class PremiumFeatureBottomSheet extends BottomSheet implements Notificati
         }
     }
 
+    public boolean canShowFeature() {
+        return startType == PremiumPreviewFragment.FEATURE_GIFTS || !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked();
+    }
+
     @Override
     public void show() {
+        if (!canShowFeature()) {
+            return;
+        }
         super.show();
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 16);
     }

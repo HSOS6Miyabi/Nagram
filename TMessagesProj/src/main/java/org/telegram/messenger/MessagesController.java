@@ -2163,6 +2163,7 @@ public class MessagesController extends BaseController implements NotificationCe
         loadPremiumFeaturesPreviewOrder(businessFeaturesTypesToPosition, mainPreferences.getString("businessFeaturesTypesToPosition", null));
         if (pendingSuggestions != null) {
             pendingSuggestions = new HashSet<>(pendingSuggestions);
+            pendingSuggestions.removeIf(suggestion -> suggestion.startsWith("PREMIUM_") && !"PREMIUM_GRACE".equals(suggestion));
         } else {
             pendingSuggestions = new HashSet<>();
         }
@@ -11446,9 +11447,24 @@ public class MessagesController extends BaseController implements NotificationCe
             } else if (response instanceof TLRPC.TL_help_promoData) {
                 TLRPC.TL_help_promoData res = (TLRPC.TL_help_promoData) response;
 
-                SharedConfig.ProxyInfo proxy = SharedConfig.currentProxy;
+                AndroidUtilities.runOnUIThread(() -> {
+                    pendingSuggestions = new HashSet<>(res.pending_suggestions);
+                    pendingSuggestions.removeIf(suggestion -> suggestion.startsWith("PREMIUM_") && !"PREMIUM_GRACE".equals(suggestion));
+                    if (NaConfig.INSTANCE.getDisableSuggestionView().Bool()) {
+                        pendingSuggestions = new HashSet<>();
+                    }
+                    dismissedSuggestions = new HashSet<>(res.dismissed_suggestions);
+                    customPendingSuggestion = res.custom_pending_suggestion;
+                    getNotificationCenter().postNotificationName(NotificationCenter.newSuggestionsAvailable);
+
+                    SharedPreferences.Editor editor1 = mainPreferences.edit();
+                    editor1.putStringSet("pendingSuggestions", pendingSuggestions);
+                    editor1.putStringSet("dismissedSuggestions", dismissedSuggestions);
+                    editor1.commit();
+                });
+
                 if (res.proxy || TextUtils.isEmpty(res.psa_type)) {
-                    nextPromoInfoCheckTime = getConnectionsManager().getCurrentTime() + 60 * 60;
+                    nextPromoInfoCheckTime = res.expires;
                     noDialog = true;
                 } else {
 
@@ -11517,18 +11533,6 @@ public class MessagesController extends BaseController implements NotificationCe
                             removePromoDialog();
                         }
                         promoDialog = dialogs_dict.get(did);
-                        pendingSuggestions = new HashSet<>(res.pending_suggestions);
-                        if (NaConfig.INSTANCE.getDisableSuggestionView().Bool()) {
-                            pendingSuggestions = new HashSet<>();
-                        }
-                        dismissedSuggestions = new HashSet<>(res.dismissed_suggestions);
-                        customPendingSuggestion = res.custom_pending_suggestion;
-                        getNotificationCenter().postNotificationName(NotificationCenter.newSuggestionsAvailable);
-
-                        SharedPreferences.Editor editor1 = mainPreferences.edit();
-                        editor1.putStringSet("pendingSuggestions", pendingSuggestions);
-                        editor1.putStringSet("dismissedSuggestions", dismissedSuggestions);
-                        editor1.commit();
 
                         if (promoDialog != null) {
                             checkingPromoInfo = false;

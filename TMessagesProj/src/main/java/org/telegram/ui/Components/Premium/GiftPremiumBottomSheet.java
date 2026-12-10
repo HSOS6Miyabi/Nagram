@@ -297,7 +297,17 @@ public class GiftPremiumBottomSheet extends BottomSheetWithRecyclerListView impl
         }
     }
 
+    @Override
+    public void show() {
+        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
+            super.show();
+        }
+    }
+
     private void onGiftPremium() {
+        if (MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
+            return;
+        }
         GiftTier tier = giftTiers.get(selectedTierIndex);
         if (BuildVars.useInvoiceBilling()) {
             if (getBaseFragment().getParentActivity() instanceof LaunchActivity) {

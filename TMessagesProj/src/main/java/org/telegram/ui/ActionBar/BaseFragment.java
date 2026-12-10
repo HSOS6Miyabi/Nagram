@@ -58,6 +58,8 @@ import org.telegram.messenger.MediaController;
 import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.ui.Components.Premium.PremiumFeatureBottomSheet;
+import org.telegram.ui.Components.Premium.PremiumPreviewBottomSheet;
+import org.telegram.ui.Components.Premium.GiftPremiumBottomSheet;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.NotificationsController;
@@ -990,6 +992,9 @@ public abstract class BaseFragment {
 
     public Dialog showDialog(Dialog dialog, boolean allowInTransition, final Dialog.OnDismissListener onDismissListener) {
         if (dialog instanceof PremiumFeatureBottomSheet && !((PremiumFeatureBottomSheet) dialog).canShowFeature()) {
+            return null;
+        }
+        if (dialog instanceof PremiumPreviewBottomSheet && !((PremiumPreviewBottomSheet) dialog).canShowPreview() || dialog instanceof GiftPremiumBottomSheet && getMessagesController().premiumPurchaseBlocked()) {
             return null;
         }
         if (dialog == null || parentLayout == null || parentLayout.isTransitionAnimationInProgress() || parentLayout.isSwipeInProgress() || !allowInTransition && parentLayout.checkTransitionAnimation()) {

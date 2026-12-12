@@ -1,0 +1,2695 @@
+diff --git a/.github/workflows/debug.yml b/.github/workflows/debug.yml
+index 8719d2988..90b020ebd 100644
+--- a/.github/workflows/debug.yml
++++ b/.github/workflows/debug.yml
+@@ -14,6 +14,8 @@ jobs:
+     name: Gradle Build
+     runs-on: ubuntu-latest
+     env:
++      TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
++      TELEGRAM_APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+       CCACHE_NOHASHDIR: "true"
+       CCACHE_MAXSIZE: "5G"
+diff --git a/.github/workflows/pr.yml b/.github/workflows/pr.yml
+index e2757cab8..40870876f 100644
+--- a/.github/workflows/pr.yml
++++ b/.github/workflows/pr.yml
+@@ -12,6 +12,8 @@ jobs:
+     name: Gradle Build
+     runs-on: ubuntu-latest
+     env:
++      TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
++      TELEGRAM_APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+       CCACHE_NOHASHDIR: "true"
+       CCACHE_MAXSIZE: "5G"
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index bca37a99a..0006ebd30 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -17,6 +17,8 @@ jobs:
+     name: Gradle Build
+     runs-on: ubuntu-latest
+     env:
++      TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
++      TELEGRAM_APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+       CCACHE_NOHASHDIR: "true"
+       CCACHE_MAXSIZE: "5G"
+diff --git a/TMessagesProj/build.gradle b/TMessagesProj/build.gradle
+index a5b5109e3..bbb5cc1d4 100644
+--- a/TMessagesProj/build.gradle
++++ b/TMessagesProj/build.gradle
+@@ -239,6 +239,9 @@ dependencies {
+     testImplementation "junit:junit:4.13.2"
+     testImplementation "androidx.test:core:1.5.0"
+     testImplementation "org.robolectric:robolectric:4.16.1"
++    androidTestImplementation "androidx.test:core:1.6.1"
++    androidTestImplementation "androidx.test:runner:1.6.2"
++    androidTestImplementation "androidx.test.ext:junit:1.2.1"
+ }
+ 
+ android {
+@@ -321,10 +324,8 @@ android {
+ 
+         //obtain your own keys at https://core.telegram.org/api/obtaining_api_id
+ 
+-        if (properties != null) {
+-            appId = properties.getProperty("TELEGRAM_APP_ID") ?: System.getenv("TELEGRAM_APP_ID") ?: appId
+-            appHash = properties.getProperty("TELEGRAM_APP_HASH") ?: System.getenv("TELEGRAM_APP_HASH") ?: appHash
+-        }
++        appId = System.getenv("TELEGRAM_APP_ID") ?: properties?.getProperty("TELEGRAM_APP_ID") ?: appId
++        appHash = System.getenv("TELEGRAM_APP_HASH") ?: properties?.getProperty("TELEGRAM_APP_HASH") ?: appHash
+ 
+         buildConfigField "String", "BUILD_VERSION_STRING", "\"" + verName + "\""
+         buildConfigField "long", "BUILD_TIMESTAMP", APP_BUILD_TIMESTAMP + ""
+@@ -579,3 +580,18 @@ sentry {
+     // Default is enabled.
+     telemetry = true
+ }
++
++androidComponents.finalizeDsl { extension ->
++    def signing = extension.signingConfigs.getByName("release")
++    def certificate = ""
++    if (signing.storeFile?.isFile() && signing.storePassword && signing.keyAlias) {
++        def store = java.security.KeyStore.getInstance(signing.storeFile, signing.storePassword.toCharArray())
++        def signer = store.getCertificate(signing.keyAlias)
++        if (signer == null) {
++            throw new GradleException("The configured signing alias has no certificate")
++        }
++        certificate = Base64.encoder.encodeToString(signer.encoded)
++    }
++    extension.defaultConfig.buildConfigField("String", "SIGNING_CERTIFICATE_BASE64", '"' + certificate + '"')
++}
++
+diff --git a/TMessagesProj/jni/integrity/CMakeLists.txt b/TMessagesProj/jni/integrity/CMakeLists.txt
+index 05e306265..e9639f402 100644
+--- a/TMessagesProj/jni/integrity/CMakeLists.txt
++++ b/TMessagesProj/jni/integrity/CMakeLists.txt
+@@ -2,8 +2,7 @@ add_library(integrity STATIC
+         integrity/integrity.cpp
+         integrity/meth.cpp
+         integrity/openat.c
+-        integrity/read_cert.cpp
+-        integrity/SHA1.cpp)
++        integrity/read_cert.cpp)
+ target_compile_options(integrity PUBLIC
+         -Oz -Wall -fvisibility=hidden)
+ target_include_directories(integrity PUBLIC
+diff --git a/TMessagesProj/jni/integrity/integrity.cpp b/TMessagesProj/jni/integrity/integrity.cpp
+index 3a69e53f6..fe4308d0b 100644
+--- a/TMessagesProj/jni/integrity/integrity.cpp
++++ b/TMessagesProj/jni/integrity/integrity.cpp
+@@ -1,9 +1,7 @@
+ #include "meth.h"
+ #include "openat.h"
+ #include "read_cert.h"
+-#include "SHA1.h"
+-
+-static const char *SIGN = "3A0F57FE06485D0B90D0ACD990E3A30328E3988D";
++#include <cstring>
+ 
+ extern "C" {
+ int verifySign(JNIEnv *env) {
+@@ -18,27 +16,46 @@ int verifySign(JNIEnv *env) {
+         return JNI_ERR;
+     }
+     std::string sign = read_certificate(fd);
+-    if (!more_check(fd, resourcePath)) {
++    bool validPath = more_check(fd, resourcePath);
++    close(fd);
++    if (sign.empty() || !validPath) {
+         return JNI_ERR;
+     }
+-    close(fd);
+-    std::string s = toolkit::SHA1::encode(sign);
+-    // 使用标准库算法将小写字母转换为大写字母
+-    for (char &c : s) {
+-        if (c >= 'a' && c <= 'z') {
+-            c = c - 'a' + 'A';  // 转换成大写
+-        }
+-    }
+-    const char* hex_sha = s.c_str();
+ 
+-    LOGI("应用读取的签名为：%s", hex_sha);
+-    LOGI("应用预置的签名为：%s", SIGN);
+-    int result = strcmp(hex_sha, SIGN);
+-    if (result == 0) { // 签名一致
+-        LOGI("签名一致");
+-        return JNI_OK;
+-    }
+-    LOGE("签名校验失败");
+-    return JNI_ERR;
++    jclass buildConfig = env->FindClass("org/telegram/messenger/BuildConfig");
++    if (buildConfig == nullptr) {
++        return JNI_ERR;
++    }
++    jfieldID certificateField = env->GetStaticFieldID(buildConfig, "SIGNING_CERTIFICATE_BASE64", "Ljava/lang/String;");
++    if (certificateField == nullptr) {
++        return JNI_ERR;
++    }
++    auto certificate = static_cast<jstring>(env->GetStaticObjectField(buildConfig, certificateField));
++    if (certificate == nullptr) {
++        return JNI_ERR;
++    }
++    jclass base64 = env->FindClass("android/util/Base64");
++    if (base64 == nullptr) {
++        return JNI_ERR;
++    }
++    jmethodID decode = env->GetStaticMethodID(base64, "decode", "(Ljava/lang/String;I)[B");
++    if (decode == nullptr) {
++        return JNI_ERR;
++    }
++    auto expected = static_cast<jbyteArray>(env->CallStaticObjectMethod(base64, decode, certificate, 0));
++    if (env->ExceptionCheck() || expected == nullptr) {
++        return JNI_ERR;
++    }
++    jsize length = env->GetArrayLength(expected);
++    if (length <= 0 || static_cast<size_t>(length) != sign.size()) {
++        return JNI_ERR;
++    }
++    jbyte *bytes = env->GetByteArrayElements(expected, nullptr);
++    if (bytes == nullptr) {
++        return JNI_ERR;
++    }
++    bool matches = std::memcmp(bytes, sign.data(), sign.size()) == 0;
++    env->ReleaseByteArrayElements(expected, bytes, JNI_ABORT);
++    return matches ? JNI_OK : JNI_ERR;
+ }
+ }
+diff --git a/TMessagesProj/proguard-rules.pro b/TMessagesProj/proguard-rules.pro
+index 24bf98448..83bffd058 100644
+--- a/TMessagesProj/proguard-rules.pro
++++ b/TMessagesProj/proguard-rules.pro
+@@ -48,6 +48,9 @@
+ -keep class org.telegram.messenger.voip.* { *; }
+ -keep class org.telegram.SQLite.** { *; }
+ -keep class org.telegram.tgnet.ConnectionsManager { *; }
++-keep class org.telegram.messenger.BuildConfig {
++    public static final java.lang.String SIGNING_CERTIFICATE_BASE64;
++}
+ -keep class org.telegram.tgnet.NativeByteBuffer { *; }
+ -keep class org.telegram.tgnet.RequestTimeDelegate { *; }
+ -keep class org.telegram.tgnet.RequestDelegate { *; }
+diff --git a/TMessagesProj/src/androidTest/AndroidManifest.xml b/TMessagesProj/src/androidTest/AndroidManifest.xml
+new file mode 100644
+index 000000000..09917a7f0
+--- /dev/null
++++ b/TMessagesProj/src/androidTest/AndroidManifest.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
++
++    <uses-sdk tools:overrideLibrary="com.google.mlkit.vision.segmentation.subject" />
++
++</manifest>
+diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/car/CarVoiceAttachmentTest.java b/TMessagesProj/src/androidTest/java/org/telegram/messenger/car/CarVoiceAttachmentTest.java
+similarity index 83%
+rename from TMessagesProj/src/test/java/org/telegram/messenger/car/CarVoiceAttachmentTest.java
+rename to TMessagesProj/src/androidTest/java/org/telegram/messenger/car/CarVoiceAttachmentTest.java
+index 0da54d792..60d6a1290 100644
+--- a/TMessagesProj/src/test/java/org/telegram/messenger/car/CarVoiceAttachmentTest.java
++++ b/TMessagesProj/src/androidTest/java/org/telegram/messenger/car/CarVoiceAttachmentTest.java
+@@ -9,25 +9,21 @@ import android.net.Uri;
+ 
+ import androidx.core.content.FileProvider;
+ import androidx.test.core.app.ApplicationProvider;
++import androidx.test.ext.junit.runners.AndroidJUnit4;
+ 
+ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+-import org.robolectric.RobolectricTestRunner;
+-import org.robolectric.annotation.Config;
+ 
+ import java.io.File;
+ import java.io.FileOutputStream;
+ import java.io.IOException;
+-import java.lang.reflect.Field;
+-import java.util.Map;
+ 
+ /**
+  * Covers the gating that decides whether a voice note is handed to the car as playable
+- * audio. The car host is not involved, so this runs on the JVM.
++ * audio, using the registered provider and device filesystem.
+  */
+-@RunWith(RobolectricTestRunner.class)
+-@Config(application = android.app.Application.class)
++@RunWith(AndroidJUnit4.class)
+ public class CarVoiceAttachmentTest {
+ 
+     private Context context;
+@@ -35,14 +31,7 @@ public class CarVoiceAttachmentTest {
+     private File voiceFile;
+ 
+     @Before
+-    public void setUp() throws Exception {
+-        // FileProvider memoises a PathStrategy per authority in a static map, and the
+-        // strategy holds absolute roots. Robolectric hands each test method its own data
+-        // directory, so a strategy cached by an earlier test points at a directory this one
+-        // does not use, and getUriForFile then rejects a perfectly valid file. Production
+-        // never sees this: there, the data directory is fixed for the process lifetime.
+-        clearFileProviderCache();
+-
++    public void setUp() throws IOException {
+         context = ApplicationProvider.getApplicationContext();
+         authority = context.getPackageName() + ".provider";
+         // provider_paths.xml maps cache-media to the cache directory's media/ subtree.
+@@ -61,9 +50,12 @@ public class CarVoiceAttachmentTest {
+                 + " packageName=" + context.getPackageName()
+                 + " cacheDir=" + context.getCacheDir();
+ 
++        Uri directUri = FileProvider.getUriForFile(context, authority, voiceFile);
+         Uri uri = CarVoiceAttachment.resolveUri(context, authority, voiceFile, true, false);
+ 
++        assertNotNull(state, directUri);
+         assertNotNull(state, uri);
++        assertEquals(state, directUri, uri);
+         assertEquals("content", uri.getScheme());
+         assertEquals(authority, uri.getAuthority());
+     }
+@@ -144,10 +136,4 @@ public class CarVoiceAttachmentTest {
+             out.write(new byte[count]);
+         }
+     }
+-
+-    private static void clearFileProviderCache() throws Exception {
+-        Field cache = FileProvider.class.getDeclaredField("sCache");
+-        cache.setAccessible(true);
+-        ((Map<?, ?>) cache.get(null)).clear();
+-    }
+ }
+diff --git a/TMessagesProj/src/androidTest/java/org/telegram/test/PlainApplicationTestRunner.java b/TMessagesProj/src/androidTest/java/org/telegram/test/PlainApplicationTestRunner.java
+new file mode 100644
+index 000000000..77375ce05
+--- /dev/null
++++ b/TMessagesProj/src/androidTest/java/org/telegram/test/PlainApplicationTestRunner.java
+@@ -0,0 +1,15 @@
++package org.telegram.test;
++
++import android.app.Application;
++import android.content.Context;
++
++import androidx.test.runner.AndroidJUnitRunner;
++
++public class PlainApplicationTestRunner extends AndroidJUnitRunner {
++
++    @Override
++    public Application newApplication(ClassLoader classLoader, String className, Context context)
++            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
++        return super.newApplication(classLoader, Application.class.getName(), context);
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java
+index 0cf4906a1..ba28cc68d 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MediaDataController.java
+@@ -654,6 +654,9 @@ public class MediaDataController extends BaseController {
+     }
+ 
+     public void loadPremiumPromo(boolean cache) {
++        if (getMessagesController().premiumFeaturesBlocked()) {
++            return;
++        }
+         isLoadingPremiumPromo = true;
+         if (cache) {
+             getMessagesStorage().getStorageQueue().postRunnable(() -> {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+index 070f0c826..a91ea55e8 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+@@ -604,10 +604,10 @@ public class MessagesController extends BaseController implements NotificationCe
+         return !config.starsLocked.get();
+     }
+     public boolean premiumFeaturesBlocked() {
+-        return config.premiumLocked.get() && !getUserConfig().isPremium();
++        return true;
+     }
+     public boolean premiumPurchaseBlocked() {
+-        return config.premiumLocked.get();
++        return true;
+     }
+ 
+ 
+@@ -711,7 +711,7 @@ public class MessagesController extends BaseController implements NotificationCe
+         if (dialogFilters.isEmpty()) {
+             return;
+         }
+-        if (!premium) {
++        if (!premium || !getUserConfig().isPremium()) {
+             if (!dialogFilters.get(0).isDefault()) {
+                 for (int i = 1; i < dialogFilters.size(); i++) {
+                     if (dialogFilters.get(i).isDefault()) {
+@@ -787,9 +787,6 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     public boolean isPremiumUser(TLRPC.User currentUser) {
+-        if (NekoConfig.localPremium.Bool() && currentUser.id == getUserConfig().getClientUserId()) {
+-            return true;
+-        }
+         return currentUser != null && currentUser.premium && !isSupportUser(currentUser);
+     }
+ 
+@@ -859,8 +856,12 @@ public class MessagesController extends BaseController implements NotificationCe
+ 
+                 for (int i = 0; i < stickerSet.documents.size(); i++) {
+                     if (MessageObject.isPremiumSticker(stickerSet.documents.get(i))) {
+-                        stickerSet.documents.remove(i);
+-                        stickerSet.packs.remove(i);
++                        final Long documentId = stickerSet.documents.remove(i).id;
++                        for (TLRPC.TL_stickerPack pack : stickerSet.packs) {
++                            pack.documents.remove(documentId);
++                        }
++                        stickerSet.packs.removeIf(pack -> pack.documents.isEmpty());
++                        stickerSet.keywords.removeIf(keyword -> keyword.document_id == documentId);
+                         i--;
+                         if (stickerSet.documents.isEmpty()) {
+                             return null;
+@@ -1761,6 +1762,10 @@ public class MessagesController extends BaseController implements NotificationCe
+         promoDialogId = mainPreferences.getLong("proxy_dialog", 0);
+         nextPromoInfoCheckTime = mainPreferences.getInt("nextPromoInfoCheckTime", 0);
+         promoDialogType = mainPreferences.getInt("promo_dialog_type", 0);
++        if (promoDialogType != PROMO_TYPE_PSA) {
++            promoDialogId = 0;
++            nextPromoInfoCheckTime = 0;
++        }
+         promoPsaMessage = mainPreferences.getString("promo_psa_message", null);
+         promoPsaType = mainPreferences.getString("promo_psa_type", null);
+         proxyDialogAddress = mainPreferences.getString("proxyDialogAddress", null);
+@@ -1845,6 +1850,7 @@ public class MessagesController extends BaseController implements NotificationCe
+         loadPremiumFeaturesPreviewOrder(businessFeaturesTypesToPosition, mainPreferences.getString("businessFeaturesTypesToPosition", null));
+         if (pendingSuggestions != null) {
+             pendingSuggestions = new HashSet<>(pendingSuggestions);
++            pendingSuggestions.removeIf(suggestion -> suggestion.startsWith("PREMIUM_") && !"PREMIUM_GRACE".equals(suggestion));
+         } else {
+             pendingSuggestions = new HashSet<>();
+         }
+@@ -9280,9 +9286,24 @@ public class MessagesController extends BaseController implements NotificationCe
+             } else if (response instanceof TLRPC.TL_help_promoData) {
+                 TLRPC.TL_help_promoData res = (TLRPC.TL_help_promoData) response;
+ 
+-                SharedConfig.ProxyInfo proxy = SharedConfig.currentProxy;
+-                if (res.proxy && (NekoConfig.hideProxySponsorChannel.Bool())) {
+-                    nextPromoInfoCheckTime = getConnectionsManager().getCurrentTime() + 60 * 60;
++                AndroidUtilities.runOnUIThread(() -> {
++                    pendingSuggestions = new HashSet<>(res.pending_suggestions);
++                    pendingSuggestions.removeIf(suggestion -> suggestion.startsWith("PREMIUM_") && !"PREMIUM_GRACE".equals(suggestion));
++                    if (NaConfig.INSTANCE.getDisableSuggestionView().Bool()) {
++                        pendingSuggestions = new HashSet<>();
++                    }
++                    dismissedSuggestions = new HashSet<>(res.dismissed_suggestions);
++                    customPendingSuggestion = res.custom_pending_suggestion;
++                    getNotificationCenter().postNotificationName(NotificationCenter.newSuggestionsAvailable);
++
++                    SharedPreferences.Editor editor1 = mainPreferences.edit();
++                    editor1.putStringSet("pendingSuggestions", pendingSuggestions);
++                    editor1.putStringSet("dismissedSuggestions", dismissedSuggestions);
++                    editor1.commit();
++                });
++
++                if (res.proxy || TextUtils.isEmpty(res.psa_type)) {
++                    nextPromoInfoCheckTime = res.expires;
+                     noDialog = true;
+                 } else {
+ 
+@@ -20267,107 +20288,6 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     public SponsoredMessagesInfo getSponsoredMessages(long dialogId) {
+-        // na: disable ad
+-        if (true) {
+-            return null;
+-        }
+-        SponsoredMessagesInfo info = sponsoredMessages.get(dialogId);
+-        if (info != null && (info.loading || Math.abs(SystemClock.elapsedRealtime() - info.loadTime) <= 5 * 60 * 1000)) {
+-            return info;
+-        }
+-        if (dialogId < 0 ? !ChatObject.isChannel(getChat(-dialogId)) : !UserObject.isBot(getUser(dialogId))) {
+-            return null;
+-        }
+-        info = new SponsoredMessagesInfo();
+-        info.loading = true;
+-        sponsoredMessages.put(dialogId, info);
+-        SponsoredMessagesInfo infoFinal = info;
+-        TLRPC.TL_messages_getSponsoredMessages req = new TLRPC.TL_messages_getSponsoredMessages();
+-        req.peer = getInputPeer(dialogId);
+-        getConnectionsManager().sendRequest(req, (response, error) -> {
+-            ArrayList<MessageObject> result;
+-            Integer posts_between;
+-            if (response instanceof TLRPC.messages_SponsoredMessages) {
+-                TLRPC.messages_SponsoredMessages res = (TLRPC.messages_SponsoredMessages) response;
+-                if (res.messages.isEmpty()) {
+-                    result = null;
+-                    posts_between = null;
+-                } else {
+-                    if (res instanceof TLRPC.TL_messages_sponsoredMessages && (res.flags & 0x1) > 0) {
+-                        posts_between = res.posts_between;
+-                    } else {
+-                        posts_between = null;
+-                    }
+-                    result = new ArrayList<>();
+-                    AndroidUtilities.runOnUIThread(() -> {
+-                        putUsers(res.users, false);
+-                        putChats(res.chats, false);
+-                    });
+-                    final LongSparseArray<TLRPC.User> usersDict = new LongSparseArray<>();
+-                    final LongSparseArray<TLRPC.Chat> chatsDict = new LongSparseArray<>();
+-
+-                    for (int a = 0; a < res.users.size(); a++) {
+-                        TLRPC.User u = res.users.get(a);
+-                        usersDict.put(u.id, u);
+-                    }
+-                    for (int a = 0; a < res.chats.size(); a++) {
+-                        TLRPC.Chat c = res.chats.get(a);
+-                        chatsDict.put(c.id, c);
+-                    }
+-
+-                    int messageId = -10000000;
+-                    for (int a = 0, N = res.messages.size(); a < N; a++) {
+-                        TLRPC.TL_sponsoredMessage sponsoredMessage = res.messages.get(a);
+-                        TLRPC.TL_message message = new TLRPC.TL_message();
+-                        if (!sponsoredMessage.entities.isEmpty()) {
+-                            message.entities = sponsoredMessage.entities;
+-                            message.flags |= 128;
+-                        }
+-                        if (NekoConfig.hideSponsoredMessage.Bool())
+-                            message.hide = true;
+-                        message.peer_id = getPeer(dialogId);
+-                        message.flags |= 256;
+-                        message.date = getConnectionsManager().getCurrentTime();
+-                        message.id = messageId--;
+-                        message.message = sponsoredMessage.message;
+-                        if (sponsoredMessage.media != null) {
+-                            message.flags |= 512;
+-                        }
+-                        message.media = sponsoredMessage.media;
+-                        MessageObject messageObject = new MessageObject(currentAccount, message, usersDict, chatsDict, true, true);
+-                        messageObject.sponsoredId = sponsoredMessage.random_id;
+-                        messageObject.sponsoredTitle = sponsoredMessage.title;
+-                        messageObject.sponsoredUrl = sponsoredMessage.url;
+-                        messageObject.sponsoredRecommended = sponsoredMessage.recommended;
+-                        messageObject.sponsoredPhoto = sponsoredMessage.photo;
+-                        messageObject.sponsoredInfo = sponsoredMessage.sponsor_info;
+-                        messageObject.sponsoredAdditionalInfo = sponsoredMessage.additional_info;
+-                        messageObject.sponsoredButtonText = sponsoredMessage.button_text;
+-                        messageObject.sponsoredCanReport = sponsoredMessage.can_report;
+-                        messageObject.sponsoredColor = sponsoredMessage.color;
+-                        messageObject.sponsoredMedia = sponsoredMessage.media;
+-                        messageObject.setType();
+-                        messageObject.textLayoutBlocks = new ArrayList<>();
+-                        messageObject.generateThumbs(true);
+-                        result.add(messageObject);
+-                    }
+-                }
+-            } else {
+-                result = null;
+-                posts_between = null;
+-            }
+-            AndroidUtilities.runOnUIThread(() -> {
+-                if (result == null) {
+-                    sponsoredMessages.remove(dialogId);
+-                } else {
+-                    infoFinal.loadTime = SystemClock.elapsedRealtime();
+-                    infoFinal.loading = false;
+-                    infoFinal.messages = result;
+-                    infoFinal.posts_between = posts_between;
+-                    getNotificationCenter().postNotificationName(NotificationCenter.didLoadSponsoredMessages, dialogId, result);
+-                }
+-            });
+-        });
+         return null;
+     }
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NativeLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/NativeLoader.java
+index d333ef553..d94306c8e 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/NativeLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NativeLoader.java
+@@ -63,7 +63,7 @@ public class NativeLoader {
+         }
+ 
+         try {
+-            System.loadLibrary(FileUtil.extLib(LIB_NAME).getPath());
++            System.load(FileUtil.extLib(LIB_NAME).getPath());
+             FileLog.d("loaded extracted lib");
+             nativeLoaded = true;
+         } catch (Error e) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java b/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
+index c1d50a06b..2c6856645 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java
+@@ -25,7 +25,6 @@ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.List;
+ 
+-import tw.nekomimi.nekogram.NekoConfig;
+ import tw.nekomimi.nekogram.helpers.remote.ExtendedHelper;
+ 
+ public class UserConfig extends BaseController {
+@@ -633,11 +632,7 @@ public class UserConfig extends BaseController {
+     }
+ 
+     public boolean isPremium() {
+-        TLRPC.User user = currentUser;
+-        if (user == null) {
+-            return false;
+-        }
+-        return user.premium || NekoConfig.localPremium.Bool();
++        return false;
+     }
+ 
+     public Long getEmojiStatus() {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java b/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java
+deleted file mode 100644
+index 210741616..000000000
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java
++++ /dev/null
+@@ -1,895 +0,0 @@
+-package org.telegram.messenger.video;
+-
+-import static org.telegram.messenger.AndroidUtilities.checkAndroidTheme;
+-import static org.telegram.messenger.AndroidUtilities.dp;
+-import static org.telegram.messenger.AndroidUtilities.lerp;
+-import static org.telegram.messenger.LocaleController.getString;
+-
+-import android.app.Activity;
+-import android.content.Context;
+-import android.graphics.Canvas;
+-import android.graphics.ColorFilter;
+-import android.graphics.Paint;
+-import android.graphics.PixelFormat;
+-import android.graphics.PorterDuff;
+-import android.graphics.PorterDuffColorFilter;
+-import android.graphics.Typeface;
+-import android.graphics.drawable.Drawable;
+-import android.net.Uri;
+-import android.text.SpannableStringBuilder;
+-import android.text.Spanned;
+-import android.text.TextUtils;
+-import android.util.LruCache;
+-import android.util.TypedValue;
+-import android.view.Gravity;
+-import android.view.View;
+-import android.view.ViewGroup;
+-import android.widget.FrameLayout;
+-import android.widget.ImageView;
+-import android.widget.LinearLayout;
+-import android.widget.TextView;
+-
+-import androidx.annotation.NonNull;
+-import androidx.annotation.Nullable;
+-
+-import org.aspectj.lang.annotation.AdviceName;
+-import org.telegram.messenger.AndroidUtilities;
+-import org.telegram.messenger.ApplicationLoader;
+-import org.telegram.messenger.BuildVars;
+-import org.telegram.messenger.FileLoader;
+-import org.telegram.messenger.ImageLocation;
+-import org.telegram.messenger.LocaleController;
+-import org.telegram.messenger.MessagesController;
+-import org.telegram.messenger.R;
+-import org.telegram.messenger.UserConfig;
+-import org.telegram.messenger.Utilities;
+-import org.telegram.messenger.browser.Browser;
+-import org.telegram.tgnet.ConnectionsManager;
+-import org.telegram.tgnet.TLRPC;
+-import org.telegram.ui.ActionBar.ActionBarMenuSubItem;
+-import org.telegram.ui.ActionBar.ActionBarPopupWindow;
+-import org.telegram.ui.ActionBar.BaseFragment;
+-import org.telegram.ui.ActionBar.SimpleTextView;
+-import org.telegram.ui.ActionBar.Theme;
+-import org.telegram.ui.ActionBar.ThemeBind;
+-import org.telegram.ui.ChatActivity;
+-import org.telegram.ui.Components.AnimatedFloat;
+-import org.telegram.ui.Components.AnimatedTextView;
+-import org.telegram.ui.Components.BackupImageView;
+-import org.telegram.ui.Components.Bulletin;
+-import org.telegram.ui.Components.BulletinFactory;
+-import org.telegram.ui.Components.CubicBezierInterpolator;
+-import org.telegram.ui.Components.ItemOptions;
+-import org.telegram.ui.Components.LayoutHelper;
+-import org.telegram.ui.Components.LinkSpanDrawable;
+-import org.telegram.ui.Components.Premium.PremiumFeatureBottomSheet;
+-import org.telegram.ui.Components.RLottieImageView;
+-import org.telegram.ui.Components.Text;
+-import org.telegram.ui.DarkBlueThemeResourcesProvider;
+-import org.telegram.ui.LaunchActivity;
+-import org.telegram.ui.PremiumPreviewFragment;
+-import org.telegram.ui.ReportBottomSheet;
+-import org.telegram.ui.RevenueSharingAdsInfoBottomSheet;
+-import org.telegram.ui.Stories.DarkThemeResourceProvider;
+-
+-import java.util.ArrayList;
+-import java.util.Objects;
+-
+-import tw.nekomimi.nekogram.NekoConfig;
+-
+-public class VideoAds {
+-
+-    private final int currentAccount;
+-    private final long dialogId;
+-    private final int msg_id;
+-    private BulletinFactory bulletinFactory;
+-
+-    private int start_delay, between_delay;
+-    private final ArrayList<TLRPC.TL_sponsoredMessage> ads = new ArrayList<>();
+-    private long lastTime = 0;
+-    private boolean first = true;
+-    private long currentBulletinPassedTime;
+-
+-    private final VideoAdsCache cache;
+-
+-    private static class VideoAdsLocation {
+-        public VideoAdsLocation(int currentAccount,
+-                                long dialogId) {
+-            this.currentAccount = currentAccount;
+-            this.dialogId = dialogId;
+-        }
+-        int currentAccount;
+-        long dialogId;
+-        @Override
+-        public boolean equals(Object o) {
+-            if (this == o) return true;
+-            if (o == null || getClass() != o.getClass()) return false;
+-            VideoAdsLocation that = (VideoAdsLocation) o;
+-            return currentAccount == that.currentAccount && dialogId == that.dialogId;
+-        }
+-        @Override
+-        public int hashCode() {
+-            return Objects.hash(currentAccount, dialogId);
+-        }
+-    }
+-
+-    private static class VideoAdsCache {
+-        final int msgId;
+-        int startDelay, betweenDelay;
+-        final ArrayList<TLRPC.TL_sponsoredMessage> ads = new ArrayList<>();
+-        long loadTime;
+-        boolean loaded;
+-
+-        VideoAdsCache(int msgId) {
+-            this.msgId = msgId;
+-        }
+-    }
+-
+-    private static final LruCache<VideoAdsLocation, VideoAdsCache> cached = new LruCache<>(3);
+-
+-    public static void dropCache() {
+-        cached.evictAll();
+-    }
+-
+-public static VideoAds make(
+-        int currentAccount,
+-        long dialogId,
+-        int msg_id,
+-        BulletinFactory bulletinFactory
+-    ) {
+-        final VideoAdsLocation key = new VideoAdsLocation(currentAccount, dialogId);
+-        VideoAdsCache cache = cached.get(key);
+-        if (cache == null || cache.msgId != msg_id || System.currentTimeMillis() - cache.loadTime > 3 * 60 * 1000) {
+-            cached.put(key, cache = new VideoAdsCache(msg_id));
+-        }
+-        return new VideoAds(currentAccount, dialogId, msg_id, bulletinFactory, cache);
+-    }
+-
+-    private VideoAds(
+-        int currentAccount,
+-        long dialogId,
+-        int msg_id,
+-        BulletinFactory bulletinFactory,
+-        VideoAdsCache cache
+-    ) {
+-        this.currentAccount = currentAccount;
+-        this.dialogId = dialogId;
+-        this.msg_id = msg_id;
+-        this.cache = cache;
+-        this.lastTime = System.currentTimeMillis();
+-        init(bulletinFactory);
+-    }
+-
+-    public boolean videoWasPlaying;
+-    private boolean lastPopupShown;
+-    private Runnable onPopupCallback;
+-    public void setPauseOnPopupCallback(Runnable onPopupCallback) {
+-        this.onPopupCallback = onPopupCallback;
+-    }
+-    private void checkPopupShownCallback() {
+-        if (lastPopupShown != isPopupShown()) {
+-            lastPopupShown = isPopupShown();
+-            if (onPopupCallback != null) {
+-                onPopupCallback.run();
+-            }
+-        }
+-    }
+-    public boolean isPopupShown() {
+-        return currentMenu != null && currentMenu.isShown() || premiumSheet != null && premiumSheet.isShown();
+-    }
+-
+-    private void init(BulletinFactory bulletinFactory) {
+-        this.bulletinFactory = bulletinFactory;
+-        this.lastTime = System.currentTimeMillis();
+-        this.first = true;
+-        if (cache.loaded) {
+-            start_delay = cache.startDelay;
+-            between_delay = cache.betweenDelay;
+-            ads.addAll(cache.ads);
+-            loaded = true;
+-            schedule();
+-        } else {
+-            load();
+-        }
+-    }
+-
+-    private int requestId;
+-    private boolean loading, loaded;
+-    private void load() {
+-        if (loading || loaded) return;
+-
+-        if (UserConfig.getInstance(currentAccount).isPremium() && MessagesController.getInstance(currentAccount).isSponsoredDisabled()) {
+-            return;
+-        }
+-
+-        loading = true;
+-
+-        TLRPC.TL_messages_getSponsoredMessages req = new TLRPC.TL_messages_getSponsoredMessages();
+-        req.peer = MessagesController.getInstance(currentAccount).getInputPeer(dialogId);
+-        req.flags |= 1;
+-        req.msg_id = msg_id;
+-        requestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+-            if (!loading) return;
+-
+-            if (res instanceof TLRPC.TL_messages_sponsoredMessages) {
+-                final TLRPC.TL_messages_sponsoredMessages r = (TLRPC.TL_messages_sponsoredMessages) res;
+-                MessagesController.getInstance(currentAccount).putUsers(r.users, false);
+-                MessagesController.getInstance(currentAccount).putChats(r.chats, false);
+-                ads.addAll(r.messages);
+-                start_delay = r.start_delay;
+-                between_delay = r.between_delay;
+-
+-                cache.ads.clear();
+-                cache.ads.addAll(r.messages);
+-                cache.startDelay = r.start_delay;
+-                cache.betweenDelay = r.between_delay;
+-            }
+-
+-            cache.loadTime = System.currentTimeMillis();
+-            cache.loaded = true;
+-            loaded = true;
+-            loading = false;
+-
+-            schedule();
+-        }));
+-    }
+-
+-    private void schedule() {
+-        AndroidUtilities.cancelRunOnUIThread(showRunnable);
+-        if (!loaded || ads.isEmpty()) return;
+-        final int delay = first ? start_delay : between_delay;
+-        final long timePassed = System.currentTimeMillis() - lastTime;
+-        AndroidUtilities.runOnUIThread(showRunnable, Math.max(0, delay * 1000L - timePassed));
+-    }
+-
+-    private long waitingTimeSince;
+-    private boolean waitingPaused;
+-    public void setWaitingPaused(boolean paused) {
+-        if (waitingPaused == paused) return;
+-        waitingPaused = paused;
+-        AndroidUtilities.cancelRunOnUIThread(showRunnable);
+-        if (paused) {
+-            waitingTimeSince = System.currentTimeMillis();
+-        } else {
+-            final long pausedTime = System.currentTimeMillis() - waitingTimeSince;
+-            lastTime += pausedTime;
+-            if (bulletin == null) {
+-                schedule();
+-            }
+-        }
+-    }
+-
+-    private Bulletin bulletin;
+-    private long bulletinShowTime;
+-    private final Runnable showRunnable = this::show;
+-
+-    private ItemOptions currentMenu;
+-    private float currentMenuTranslationY;
+-
+-    private void show() {
+-        if (ads.isEmpty()) return;
+-        final TLRPC.TL_sponsoredMessage ad = ads.get(0);
+-        final long showTime = System.currentTimeMillis() - currentBulletinPassedTime;
+-        bulletinShowTime = showTime;
+-
+-        if (bulletin != null) {
+-            bulletin.hide();
+-            bulletin = null;
+-        }
+-
+-        final Context context = bulletinFactory.getContext();
+-        final Theme.ResourcesProvider resourcesProvider = bulletinFactory.getResourcesProvider();
+-
+-        final AdLayout layout = new AdLayout(context, resourcesProvider) {
+-            @Override
+-            public void updatePosition() {
+-                super.updatePosition();
+-                if (currentMenu != null) {
+-                    currentMenu.setTranslationY(getTranslationY() - currentMenuTranslationY);
+-                }
+-            }
+-        };
+-
+-        layout.titleTextView.setText(ad.title);
+-        layout.titleTextView.setRightDrawable(new AdOptionsDrawable(bulletinFactory.getContext(), Theme.getColor(Theme.key_featuredStickers_addButton, bulletinFactory.getResourcesProvider())));
+-        layout.subtitleTextView.setText(ad.message);
+-        boolean hasMedia = false;
+-        if (ad.media != null) {
+-            if (ad.media.document != null) {
+-                TLRPC.PhotoSize thumbSize = FileLoader.getClosestPhotoSizeWithSize(ad.media.document.thumbs, 48);
+-                layout.imageView.setImage(
+-                    ImageLocation.getForDocument(ad.media.document), "48_48",
+-                    ImageLocation.getForDocument(thumbSize, ad.media.document), "48_48",
+-                    null, 0, 0, null
+-                );
+-            } else if (ad.media.photo != null) {
+-                TLRPC.PhotoSize photoSize = FileLoader.getClosestPhotoSizeWithSize(ad.media.photo.sizes, 48, true, null, true);
+-                TLRPC.PhotoSize thumbSize = FileLoader.getClosestPhotoSizeWithSize(ad.media.photo.sizes, 48, true, photoSize, false);
+-                layout.imageView.setImage(
+-                    ImageLocation.getForPhoto(photoSize, ad.media.photo), "48_48",
+-                    ImageLocation.getForPhoto(thumbSize, ad.media.photo), "48_48",
+-                    null, 0, 0, null
+-                );
+-            }
+-            hasMedia = true;
+-        } else if (ad.photo != null) {
+-            TLRPC.PhotoSize photoSize = FileLoader.getClosestPhotoSizeWithSize(ad.photo.sizes, 48, true, null, true);
+-            TLRPC.PhotoSize thumbSize = FileLoader.getClosestPhotoSizeWithSize(ad.photo.sizes, 48, true, photoSize, false);
+-            layout.imageView.setImage(
+-                ImageLocation.getForPhoto(photoSize, ad.photo), "48_48",
+-                ImageLocation.getForPhoto(thumbSize, ad.photo), "48_48",
+-                null, 0, 0, null
+-            );
+-            hasMedia = true;
+-        }
+-        if (!hasMedia) {
+-            layout.hideImage();
+-        }
+-        final CloseDrawable closeDrawable = new CloseDrawable(layout.buttonView, ad.min_display_duration, ad.max_display_duration, currentBulletinPassedTime);
+-        closeDrawable.setColor(Theme.getColor(Theme.key_featuredStickers_addButton, bulletinFactory.getResourcesProvider()));
+-        layout.buttonView.setImageDrawable(closeDrawable);
+-        layout.buttonView.setOnClickListener(v -> {
+-            if (NekoConfig.hideSponsoredMessage.Bool() || closeDrawable.isCrossAvailable()) {
+-                if (bulletin != null) {
+-                    bulletin.hide();
+-                }
+-            } else {
+-                if (UserConfig.getInstance(currentAccount).isPremium()) {
+-                    if (bulletin != null) {
+-                        bulletin.hide();
+-                        bulletin = null;
+-                    }
+-                    MessagesController.getInstance(currentAccount).disableAds(true);
+-                    bulletinFactory
+-                        .createAdReportedBulletin(LocaleController.getString(R.string.AdHidden))
+-                        .show();
+-                } else {
+-                    showPremium();
+-                }
+-            }
+-        });
+-
+-        final Bulletin thisBulletin = bulletin = bulletinFactory.create(layout, ad.max_display_duration * 1000);
+-        bulletin.setCanHide(bulletin.setCanHideOnShow = false);
+-        Runnable canHideCallback = () -> {
+-            if (bulletin != null && bulletin == thisBulletin) {
+-                bulletin.setDuration((ad.max_display_duration - ad.min_display_duration) * 1000);
+-                bulletin.setCanHide(true);
+-            }
+-        };
+-        final long[] timeWhilePaused = new long[1];
+-        final long[] lastPausedTime = new long[1];
+-        final boolean[] paused = new boolean[1];
+-        Utilities.Callback<Boolean> setPaused = newPaused -> {
+-            if (bulletin == null || bulletin != thisBulletin || newPaused == paused[0]) return;
+-            paused[0] = newPaused;
+-            closeDrawable.setPaused(paused[0]);
+-            if (paused[0]) {
+-                bulletin.setCanHide(false);
+-                lastPausedTime[0] = System.currentTimeMillis();
+-                AndroidUtilities.cancelRunOnUIThread(canHideCallback);
+-            } else {
+-                AndroidUtilities.cancelRunOnUIThread(canHideCallback);
+-                timeWhilePaused[0] += System.currentTimeMillis() - lastPausedTime[0];
+-                final long passedTime = System.currentTimeMillis() - showTime - timeWhilePaused[0];
+-                final long min = ad.min_display_duration * 1000L - passedTime;
+-                final long max = ad.max_display_duration * 1000L - passedTime;
+-                if (max <= 0) {
+-                    if (bulletin != null) {
+-                        bulletin.hide();
+-                        bulletin = null;
+-                    }
+-                } else if (min <= 0) {
+-                    bulletin.setDuration((int) max);
+-                    bulletin.setCanHide(true);
+-                } else {
+-                    AndroidUtilities.runOnUIThread(canHideCallback, min);
+-                }
+-            }
+-        };
+-        AndroidUtilities.runOnUIThread(canHideCallback, ad.min_display_duration * 1000L);
+-        final boolean[] caughtHidden = new boolean[1];
+-        bulletin.hideAfterBottomSheet = false;
+-        bulletin.setOnHideListener(() -> {
+-            if (bulletin != null && bulletin == thisBulletin) {
+-                if (caughtHidden[0]) return;
+-                caughtHidden[0] = true;
+-                if (currentMenu != null) {
+-                    currentMenu.dismiss();
+-                    currentMenu = null;
+-                }
+-                bulletin = null;
+-                currentBulletinPassedTime = 0;
+-                lastTime = System.currentTimeMillis();
+-                if (waitingPaused) {
+-                    waitingTimeSince = System.currentTimeMillis();
+-                }
+-                if (!ads.isEmpty()) {
+-                    ads.remove(0);
+-                }
+-                first = false;
+-                schedule();
+-            }
+-        });
+-        layout.titleTextView.setRightDrawableOnClick(v -> {
+-            if (bulletin == null || bulletin != thisBulletin) return;
+-            ViewGroup container = null;
+-            try {
+-                container = (ViewGroup) bulletin.getLayout().getParent().getParent();
+-            } catch (Exception e) {}
+-            if (container == null) return;
+-
+-            final Theme.ResourcesProvider resourcesProvider1 = new DarkBlueThemeResourcesProvider();
+-            ItemOptions o = ItemOptions.makeOptions(container, resourcesProvider1, bulletin.getLayout(), true, false);
+-            o.setSwipebackGravity(true, true);
+-            o.setScaleOut(true);
+-            o.setDimAlpha(0);
+-            o.setDrawScrim(false);
+-            o.setDismissWithButtons(false);
+-
+-            if (ad.sponsor_info != null || ad.additional_info != null || ad.url != null && !ad.url.startsWith("https://" + MessagesController.getInstance(currentAccount).linkPrefix)) {
+-                ItemOptions info = o.makeSwipeback();
+-
+-                ActionBarMenuSubItem backCell = new ActionBarMenuSubItem(context, true, false, resourcesProvider1);
+-                backCell.setItemHeight(44);
+-                backCell.setTextAndIcon(getString(R.string.Back), R.drawable.msg_arrow_back);
+-                backCell.getTextView().setPadding(LocaleController.isRTL ? 0 : AndroidUtilities.dp(40), 0, LocaleController.isRTL ? AndroidUtilities.dp(40) : 0, 0);
+-                backCell.setOnClickListener(v1 -> o.closeSwipeback());
+-                info.addView(backCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+-
+-                info.addView(new ActionBarPopupWindow.GapView(context, resourcesProvider1), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 8));
+-
+-                ArrayList<View> sections = new ArrayList<>();
+-
+-                if (ad.url != null && !TextUtils.equals(AndroidUtilities.getHostAuthority(ad.url), MessagesController.getInstance(currentAccount).linkPrefix)) {
+-                    TextView textView = new TextView(context);
+-                    ThemeBind.textColor(textView, Theme.key_chat_messageLinkIn, resourcesProvider1);
+-                    textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+-                    textView.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(10), AndroidUtilities.dp(18), AndroidUtilities.dp(10));
+-                    textView.setMaxWidth(AndroidUtilities.dp(300));
+-                    Uri uri = Uri.parse(ad.url);
+-                    textView.setText(Browser.replaceHostname(uri, Browser.IDN_toUnicode(uri.getHost()), null));
+-                    ThemeBind.selectorBackground(textView, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider1), 0, ad.additional_info == null ? 6 : 0), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider1);
+-                    textView.setOnClickListener(e -> {
+-                        o.dismiss();
+-                        logSponsoredClicked(ad);
+-                        Browser.openUrl(context, Uri.parse(ad.url), true, false, false, null, null, false, MessagesController.getInstance(currentAccount).config.sponsoredLinksInappAllow.get(), false);
+-                    });
+-                    textView.setOnLongClickListener(e -> {
+-                        AndroidUtilities.addToClipboard(ad.url);
+-                        return true;
+-                    });
+-                    sections.add(textView);
+-                }
+-
+-                if (ad.sponsor_info != null) {
+-                    TextView textView = new TextView(context);
+-                    ThemeBind.textColor(textView, Theme.key_actionBarDefaultSubmenuItem, resourcesProvider1);
+-                    textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+-                    textView.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(10), AndroidUtilities.dp(18), AndroidUtilities.dp(10));
+-                    textView.setMaxWidth(AndroidUtilities.dp(300));
+-                    textView.setText(ad.sponsor_info);
+-                    ThemeBind.selectorBackground(textView, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider1), 0, ad.additional_info == null ? 6 : 0), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider1);
+-                    textView.setOnClickListener(e -> {
+-                        if (AndroidUtilities.addToClipboard(ad.sponsor_info)) {
+-//                            BulletinFactory.of(Bulletin.BulletinWindow.make(context), resourcesProvider1).createCopyBulletin(LocaleController.getString(R.string.TextCopied)).show();
+-                        }
+-                    });
+-                    sections.add(textView);
+-                }
+-
+-                if (ad.additional_info != null) {
+-                    TextView textView = new TextView(context);
+-                    ThemeBind.textColor(textView, Theme.key_actionBarDefaultSubmenuItem, resourcesProvider1);
+-                    textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+-                    textView.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(10), AndroidUtilities.dp(18), AndroidUtilities.dp(10));
+-                    textView.setMaxWidth(AndroidUtilities.dp(300));
+-                    textView.setText(ad.additional_info);
+-                    ThemeBind.selectorBackground(textView, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 0, 6), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider);
+-                    textView.setOnClickListener(e -> {
+-                        if (AndroidUtilities.addToClipboard(ad.additional_info)) {
+-//                            BulletinFactory.of(Bulletin.BulletinWindow.make(activityContext), resourcesProvider1).createCopyBulletin(LocaleController.getString(R.string.TextCopied)).show();
+-                        }
+-                    });
+-                    sections.add(textView);
+-                }
+-
+-                for (int i = 0; i < sections.size(); ++i) {
+-                    View section = sections.get(i);
+-                    if (i > 0) {
+-                        FrameLayout separator = new FrameLayout(context);
+-                        ThemeBind.backgroundColor(separator, Theme.key_divider, resourcesProvider1);
+-                        LinearLayout.LayoutParams params = LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1);
+-                        params.height = 1;
+-                        info.addView(separator, params);
+-                    }
+-                    info.addView(section, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+-                }
+-                o.add(R.drawable.msg_channel, getString(R.string.SponsoredMessageSponsorReportable), () -> o.openSwipeback(info));
+-            }
+-            if (!UserConfig.getInstance(currentAccount).isPremium() && !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() && !ad.can_report) {
+-                o.add(R.drawable.msg_block2, getString(R.string.HideAd), () -> {
+-                    if (UserConfig.getInstance(currentAccount).isPremium()) {
+-                        o.dismiss();
+-                        if (bulletin != null) {
+-                            bulletin.setCanHide(true);
+-                            bulletin.hide();
+-                        }
+-                        bulletinFactory
+-                            .createAdReportedBulletin(LocaleController.getString(R.string.AdHidden))
+-                            .show();
+-                        MessagesController.getInstance(currentAccount).disableAds(true);
+-                    } else {
+-                        showPremium();
+-                    }
+-                });
+-            }
+-            if (ad.can_report) {
+-                o.add(R.drawable.msg_info, getString(R.string.AboutRevenueSharingAds), () -> {
+-                    RevenueSharingAdsInfoBottomSheet.showAlert(context, null, false, resourcesProvider1);
+-                });
+-                o.add(R.drawable.msg_block2, getString(R.string.ReportAd), () -> {
+-                    ReportBottomSheet.openSponsored(currentAccount, context, dialogId, ad, bulletinFactory, new DarkBlueThemeResourcesProvider(), this::showPremium, o::dismiss);
+-                });
+-                if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
+-                    o.addGap();
+-                    o.add(R.drawable.msg_cancel, getString(R.string.RemoveAds), () -> {
+-                        if (UserConfig.getInstance(currentAccount).isPremium()) {
+-                            o.dismiss();
+-                            if (bulletin != null) {
+-                                bulletin.setCanHide(true);
+-                                bulletin.hide();
+-                            }
+-                            bulletinFactory
+-                                .createAdReportedBulletin(LocaleController.getString(R.string.AdHidden))
+-                                .show();
+-                            MessagesController.getInstance(currentAccount).disableAds(true);
+-                        } else {
+-                            showPremium();
+-                        }
+-                    });
+-                }
+-            }
+-            if (o.getItemsCount() <= 0)
+-                return;
+-
+-            currentMenu = o;
+-            currentMenuTranslationY = layout.getTranslationY();
+-            setPaused.run(true);
+-            o.setOnDismiss(() -> {
+-                setPaused.run(false);
+-                currentMenu = null;
+-                checkPopupShownCallback();
+-            });
+-            o.show();
+-            checkPopupShownCallback();
+-        });
+-        bulletin.setOnClickListener(v -> {
+-            logSponsoredClicked(ad);
+-            Browser.openUrl(v.getContext(), Uri.parse(ad.url), true, false, false, null, null, false, MessagesController.getInstance(UserConfig.selectedAccount).config.sponsoredLinksInappAllow.get(), false);
+-        });
+-        bulletin.show();
+-        logSponsoredShown(ad);
+-    }
+-
+-    public void stop() {
+-        if (bulletin != null) {
+-            currentBulletinPassedTime = System.currentTimeMillis() - bulletinShowTime;
+-            if (!ads.isEmpty()) {
+-                final TLRPC.TL_sponsoredMessage ad = ads.get(0);
+-                if (currentBulletinPassedTime > ad.min_display_duration * 1000L) {
+-                    currentBulletinPassedTime = 0;
+-                    ads.remove(0);
+-                    first = false;
+-                }
+-            }
+-            bulletin.hide();
+-            bulletin = null;
+-        } else {
+-            currentBulletinPassedTime = 0;
+-        }
+-        if (currentMenu != null) {
+-            currentMenu.dismiss();
+-            currentMenu = null;
+-        }
+-        bulletin = null;
+-        if (loading) {
+-            ConnectionsManager.getInstance(currentAccount).cancelRequest(requestId, true);
+-            requestId = 0;
+-            loading = false;
+-        }
+-        AndroidUtilities.cancelRunOnUIThread(showRunnable);
+-        setWaitingPaused(true);
+-    }
+-
+-    public static class AdOptionsDrawable extends Drawable {
+-
+-        public final int color;
+-        public final Paint backgroundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+-        public final Text text = new Text(LocaleController.getString(R.string.SponsoredMessageAd), 11, AndroidUtilities.bold());
+-        public final Drawable icon;
+-
+-        public AdOptionsDrawable(Context context, int color) {
+-            this.color = color;
+-            icon = context.getResources().getDrawable(R.drawable.ic_ab_other).mutate();
+-            icon.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+-        }
+-
+-        @Override
+-        public void draw(@NonNull Canvas canvas) {
+-            AndroidUtilities.rectTmp.set(getBounds());
+-            AndroidUtilities.rectTmp.left += dp(4);
+-            backgroundPaint.setColor(Theme.multAlpha(color, .20f * alpha));
+-            canvas.drawRoundRect(AndroidUtilities.rectTmp, AndroidUtilities.rectTmp.height(), AndroidUtilities.rectTmp.height(), backgroundPaint);
+-
+-            text.draw(canvas, AndroidUtilities.rectTmp.left + dp(5), AndroidUtilities.rectTmp.centerY(), color, alpha);
+-
+-            icon.setBounds(getBounds().right - dp(1.66f + 11.33f), getBounds().centerY() - dp(11.33f/2), getBounds().right - dp(1.66f), getBounds().centerY() + dp(11.33f/2));
+-            icon.setAlpha((int) (0xFF * alpha));
+-            icon.draw(canvas);
+-        }
+-
+-        private float alpha = 1.0f;
+-        @Override
+-        public void setAlpha(int alpha) {
+-            this.alpha = alpha / 255f;
+-        }
+-        @Override
+-        public void setColorFilter(@Nullable ColorFilter colorFilter) {}
+-        @Override
+-        public int getOpacity() {
+-            return PixelFormat.TRANSPARENT;
+-        }
+-        @Override
+-        public int getIntrinsicHeight() {
+-            return dp(16);
+-        }
+-
+-        @Override
+-        public int getIntrinsicWidth() {
+-            return (int) (dp(4) + text.getWidth() + dp(18));
+-        }
+-    }
+-
+-    public static class CloseDrawable extends Drawable {
+-
+-        private final View parentView;
+-        private final AnimatedTextView.AnimatedTextDrawable timer = new AnimatedTextView.AnimatedTextDrawable(false, true, true);
+-        private final AnimatedFloat showCrossAnimated;
+-        private final AnimatedFloat showTimerAnimated;
+-        private final AnimatedFloat timerScaleAnimated;
+-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+-        private final long startTime;
+-        private final long min_display_duration;
+-        private final long max_display_duration;
+-
+-        public CloseDrawable(View view, int min_display_duration, int max_display_duration, long alreadyPassedTime) {
+-            this.parentView = view;
+-            this.startTime = System.currentTimeMillis() - alreadyPassedTime;
+-            this.min_display_duration = min_display_duration * 1000L;
+-            this.max_display_duration = max_display_duration * 1000L;
+-
+-            this.paint.setStyle(Paint.Style.STROKE);
+-            this.paint.setStrokeCap(Paint.Cap.ROUND);
+-            this.paint.setStrokeJoin(Paint.Join.ROUND);
+-            this.paint.setColor(0xFFFFFFFF);
+-
+-            this.timer.setCallback(view);
+-            this.timer.setGravity(Gravity.CENTER);
+-            this.timer.setTextSize(dp(12));
+-            this.timer.setTypeface(AndroidUtilities.getTypeface("fonts/num.otf"));
+-            this.timer.setOverrideFullWidth(AndroidUtilities.displaySize.x);
+-            this.timer.setTextColor(0xFFFFFFFF);
+-
+-            this.showCrossAnimated = new AnimatedFloat(parentView, 0, 420, CubicBezierInterpolator.EASE_OUT_QUINT);
+-            this.showTimerAnimated = new AnimatedFloat(parentView, 0, 420, CubicBezierInterpolator.EASE_OUT_QUINT);
+-            this.timerScaleAnimated = new AnimatedFloat(parentView, 0, 420, CubicBezierInterpolator.EASE_OUT_QUINT);
+-        }
+-
+-        public boolean isCrossAvailable() {
+-            final long now = paused ? pausedTime : System.currentTimeMillis() - minusTime;
+-            final long passed = now - startTime;
+-            return passed > min_display_duration;
+-        }
+-
+-        private long minusTime;
+-        @Override
+-        public void draw(@NonNull Canvas canvas) {
+-            final float cx = getBounds().centerX();
+-            final float cy = getBounds().centerY();
+-
+-            final long now = (paused ? pausedTime : System.currentTimeMillis()) - minusTime;
+-            final long passed = now - startTime;
+-            final long timeLeft = Math.max(0, min_display_duration - passed);
+-            final float timeLeftT = timeLeft / (float) min_display_duration;
+-
+-            final boolean showTimer = passed < min_display_duration;
+-            final float timerAlpha = showTimerAnimated.set(showTimer);
+-
+-            final String timerText = "" + (int) Math.ceil(timeLeft / 1000.0);
+-            final float timerScale = timerScaleAnimated.set(timerText.length() >= 3 ? .825f : timerText.length() >= 2 ? .875f : 1.0f);
+-            canvas.save();
+-            canvas.scale(timerScale, timerScale, cx, cy);
+-            timer.setText(timerText);
+-            timer.setBounds(cx - 1, cy - 1, cx + 1, cy + 1);
+-            timer.setAlpha((int) (alpha * timerAlpha));
+-            timer.draw(canvas);
+-            canvas.restore();
+-
+-            paint.setAlpha((int) (alpha * timerAlpha));
+-            paint.setStrokeWidth(dp(2));
+-            AndroidUtilities.rectTmp.set(cx - dp(9), cy - dp(9), cx + dp(9), cy + dp(9));
+-            canvas.drawArc(AndroidUtilities.rectTmp, -90, -360 * timeLeftT, false, paint);
+-
+-            final float crossAlpha = showCrossAnimated.set(360 * (1f - timeLeftT) > 75f);
+-            final float crossCx = lerp(cx, cx + dp(8), timerAlpha);
+-            final float crossCy = lerp(cy, cy - dp(8), timerAlpha);
+-            final float crossR = lerp(dp(5), dp(3), timerAlpha) * lerp(0.35f, 1.0f, crossAlpha);
+-
+-            paint.setAlpha((int) (alpha * crossAlpha));
+-            canvas.drawLine(crossCx - crossR, crossCy - crossR, crossCx + crossR, crossCy + crossR, paint);
+-            canvas.drawLine(crossCx - crossR, crossCy + crossR, crossCx + crossR, crossCy - crossR, paint);
+-
+-            if (timerAlpha > 0) {
+-                parentView.invalidate();
+-            }
+-        }
+-
+-        private long pausedTime;
+-        private boolean paused = false;
+-        public void setPaused(boolean paused) {
+-            if (this.paused == paused) return;
+-            this.paused = paused;
+-            if (paused) {
+-                pausedTime = System.currentTimeMillis();
+-            } else {
+-                final long timeWhilePaused = System.currentTimeMillis() - pausedTime;
+-                minusTime += timeWhilePaused;
+-            }
+-        }
+-
+-        private int alpha = 0xFF;
+-        @Override
+-        public void setAlpha(int alpha) {
+-            this.alpha = alpha;
+-        }
+-        @Override
+-        public void setColorFilter(@Nullable ColorFilter colorFilter) {
+-            timer.setColorFilter(colorFilter);
+-            paint.setColorFilter(colorFilter);
+-        }
+-        public void setColor(int color) {
+-            timer.setTextColor(color);
+-            paint.setColor(color);
+-        }
+-        @Override
+-        public int getOpacity() {
+-            return PixelFormat.TRANSPARENT;
+-        }
+-
+-        @Override
+-        public int getIntrinsicWidth() {
+-            return dp(24);
+-        }
+-        @Override
+-        public int getIntrinsicHeight() {
+-            return dp(24);
+-        }
+-    }
+-
+-    private PremiumFeatureBottomSheet premiumSheet;
+-    private void showPremium() {
+-        if (premiumSheet != null) {
+-            premiumSheet.dismiss();
+-            premiumSheet = null;
+-        }
+-        final BaseFragment dummyFragment = new BaseFragment() {
+-            @Override
+-            public int getCurrentAccount() {
+-                return VideoAds.this.currentAccount;
+-            }
+-            @Override
+-            public Context getContext() {
+-                return AndroidUtilities.findActivity(LaunchActivity.instance);
+-            }
+-            @Override
+-            public Activity getParentActivity() {
+-                Activity activity = AndroidUtilities.findActivity(ApplicationLoader.applicationContext);
+-                if (activity == null) activity = LaunchActivity.instance;
+-                return activity;
+-            }
+-        };
+-        final PremiumFeatureBottomSheet sheet = new PremiumFeatureBottomSheet(dummyFragment, PremiumPreviewFragment.PREMIUM_FEATURE_ADS, true);
+-        premiumSheet = sheet;
+-        sheet.setOnDismissListener(() -> {
+-            if (sheet == premiumSheet) {
+-                premiumSheet = null;
+-                checkPopupShownCallback();
+-            }
+-        });
+-        sheet.show();
+-        checkPopupShownCallback();
+-    }
+-
+-    public static class AdLayout extends Bulletin.ButtonLayout {
+-
+-        public final BackupImageView imageView;
+-        public final SimpleTextView titleTextView;
+-        public final LinkSpanDrawable.LinksTextView subtitleTextView;
+-        public final ImageView buttonView;
+-        private final LinearLayout linearLayout;
+-
+-        public AdLayout(@NonNull Context context, Theme.ResourcesProvider resourcesProvider) {
+-            super(context, resourcesProvider);
+-            setBackground(getThemedColor(Theme.key_undo_background));
+-
+-            imageView = new BackupImageView(context);
+-            imageView.setRoundRadius(dp(48));
+-            addView(imageView, LayoutHelper.createFrameRelatively(36, 36, Gravity.START | Gravity.CENTER_VERTICAL, 9, 0, 0, 0));
+-
+-            final int undoInfoColor = getThemedColor(Theme.key_undo_infoColor);
+-            final int undoLinkColor = getThemedColor(Theme.key_undo_cancelColor);
+-
+-            linearLayout = new LinearLayout(context);
+-            linearLayout.setOrientation(LinearLayout.VERTICAL);
+-            addView(linearLayout, LayoutHelper.createFrameRelatively(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL, 52, 8, 54, 8));
+-
+-            titleTextView = new SimpleTextView(context);
+-            titleTextView.setPadding(dp(4), 0, dp(4), 0);
+-            ThemeBind.textColor(titleTextView, Theme.key_undo_infoColor, resourcesProvider);
+-            titleTextView.setTextSize(14);
+-            titleTextView.setTypeface(AndroidUtilities.bold());
+-            linearLayout.addView(titleTextView);
+-
+-            subtitleTextView = new LinkSpanDrawable.LinksTextView(context);
+-            subtitleTextView.setPadding(dp(4), 0, dp(4), 0);
+-            ThemeBind.textColor(subtitleTextView, Theme.key_undo_infoColor, resourcesProvider);
+-            ThemeBind.linkTextColor(subtitleTextView, Theme.key_undo_cancelColor, resourcesProvider);
+-            subtitleTextView.setTypeface(Typeface.SANS_SERIF);
+-            subtitleTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+-            linearLayout.addView(subtitleTextView);
+-
+-            buttonView = new ImageView(context);
+-            buttonView.setScaleType(ImageView.ScaleType.CENTER);
+-            ThemeBind.selectorBackground(buttonView, Theme.createSelectorDrawable(Theme.multAlpha(getThemedColor(Theme.key_featuredStickers_addButton), .15f), Theme.RIPPLE_MASK_ROUNDRECT_6DP), null, ThemeBind.multAlpha(Theme.key_featuredStickers_addButton, .15f), resourcesProvider);
+-            addView(buttonView, LayoutHelper.createFrameRelatively(32, 32, Gravity.END | Gravity.CENTER_VERTICAL, 0, 0, 11, 0));
+-        }
+-
+-        @Override
+-        protected void onShow() {
+-            super.onShow();
+-//            imageView.playAnimation();
+-        }
+-
+-
+-        public CharSequence getAccessibilityText() {
+-            return titleTextView.getText() + ".\n" + subtitleTextView.getText();
+-        }
+-
+-        public void hideImage() {
+-            imageView.setVisibility(GONE);
+-            linearLayout.setLayoutParams(LayoutHelper.createFrameRelatively(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL, 10, 8, 54, 8));
+-        }
+-    }
+-
+-    public void logSponsoredShown(TLRPC.TL_sponsoredMessage ad) {
+-        if (ad == null) return;
+-        final TLRPC.TL_messages_viewSponsoredMessage req = new TLRPC.TL_messages_viewSponsoredMessage();
+-        req.random_id = ad.random_id;
+-        if (!BuildVars.DEBUG_PRIVATE_VERSION) {
+-            ConnectionsManager.getInstance(currentAccount).sendRequest(req, null);
+-        }
+-    }
+-
+-    public void logSponsoredClicked(TLRPC.TL_sponsoredMessage ad) {
+-        if (ad == null) return;
+-        final TLRPC.TL_messages_clickSponsoredMessage req = new TLRPC.TL_messages_clickSponsoredMessage();
+-        req.random_id = ad.random_id;
+-        req.media = false;
+-        req.fullscreen = false;
+-        if (!BuildVars.DEBUG_PRIVATE_VERSION) {
+-            ConnectionsManager.getInstance(currentAccount).sendRequest(req, null);
+-        }
+-    }
+-
+-}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BaseFragment.java b/TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BaseFragment.java
+index e0ad23119..701e215f2 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BaseFragment.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ActionBar/BaseFragment.java
+@@ -57,6 +57,9 @@ import org.telegram.messenger.LocationController;
+ import org.telegram.messenger.MediaController;
+ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.ui.Components.Premium.PremiumFeatureBottomSheet;
++import org.telegram.ui.Components.Premium.PremiumPreviewBottomSheet;
++import org.telegram.ui.Components.Premium.GiftPremiumBottomSheet;
+ import org.telegram.messenger.MessagesStorage;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.NotificationsController;
+@@ -989,6 +992,12 @@ public abstract class BaseFragment {
+     }
+ 
+     public Dialog showDialog(Dialog dialog, boolean allowInTransition, final Dialog.OnDismissListener onDismissListener) {
++        if (dialog instanceof PremiumFeatureBottomSheet && !((PremiumFeatureBottomSheet) dialog).canShowFeature()) {
++            return null;
++        }
++        if (dialog instanceof PremiumPreviewBottomSheet && !((PremiumPreviewBottomSheet) dialog).canShowPreview() || dialog instanceof GiftPremiumBottomSheet && getMessagesController().premiumPurchaseBlocked()) {
++            return null;
++        }
+         if (dialog == null || parentLayout == null || parentLayout.isTransitionAnimationInProgress() || parentLayout.isSwipeInProgress() || !allowInTransition && parentLayout.checkTransitionAnimation()) {
+             return null;
+         }
+@@ -1187,14 +1196,15 @@ public abstract class BaseFragment {
+         INavigationLayout[] actionBarLayout = new INavigationLayout[]{INavigationLayout.newLayout(getParentActivity(), false, () -> bottomSheet[0])};
+         actionBarLayout[0].setIsSheet(true);
+         LaunchActivity.instance.sheetFragmentsStack.add(actionBarLayout[0]);
+-        fragment.onTransitionAnimationStart(true, false);
+         bottomSheet[0] = new BottomSheet(getParentActivity(), true, fragment.getResourceProvider()) {
+             {
+                 occupyNavigationBar = params != null && params.occupyNavigationBar;
+                 drawNavigationBar = !occupyNavigationBar;
+                 actionBarLayout[0].setFragmentStack(new ArrayList<>());
+-                actionBarLayout[0].addFragmentToStack(fragment);
+-                actionBarLayout[0].showLastFragment();
++                if (actionBarLayout[0].addFragmentToStack(fragment)) {
++                    fragment.onTransitionAnimationStart(true, false);
++                    actionBarLayout[0].showLastFragment();
++                }
+                 actionBarLayout[0].getView().setPadding(backgroundPaddingLeft, 0, backgroundPaddingLeft, 0);
+                 ViewGroup view = actionBarLayout[0].getView();
+                 containerView = view;
+@@ -1296,6 +1306,10 @@ public abstract class BaseFragment {
+                 }
+             }
+         };
++        if (actionBarLayout[0].getFragmentStack().isEmpty()) {
++            LaunchActivity.instance.sheetFragmentsStack.remove(actionBarLayout[0]);
++            return null;
++        }
+         if (params != null) {
+             bottomSheet[0].setAllowNestedScroll(params.allowNestedScroll);
+             bottomSheet[0].transitionFromRight(params.transitionFromLeft);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
+index 2994e4430..481f104b2 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
+@@ -71,7 +71,6 @@ import org.telegram.ui.Components.RLottieDrawable;
+ import org.telegram.ui.Components.RecyclerListView;
+ import org.telegram.ui.DialogsActivity;
+ import org.telegram.ui.FilteredSearchView;
+-import tw.nekomimi.nekogram.NekoConfig;
+ 
+ import java.util.ArrayList;
+ import java.util.Arrays;
+@@ -140,8 +139,6 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+     private int reqId = 0;
+     private int lastReqId;
+     private int reqForumId = 0;
+-    private String sponsoredQuery;
+-    private int sponsoredReqId;
+     private int lastForumReqId;
+     public DialogsSearchAdapterDelegate delegate;
+     private int needMessagesSearch;
+@@ -1128,35 +1125,6 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+             query = null;
+         }
+         filterRecent(query);
+-        if (!TextUtils.equals(sponsoredQuery, query)) {
+-            sponsoredQuery = query;
+-            sponsoredPeers.clear();
+-            if (sponsoredReqId != 0) {
+-                ConnectionsManager.getInstance(currentAccount).cancelRequest(sponsoredReqId, true);
+-                sponsoredReqId = 0;
+-            }
+-            if (NekoConfig.hideSponsoredMessage.Bool() || query == null || query.length() < 4 || UserConfig.getInstance(currentAccount).isPremium() && MessagesController.getInstance(currentAccount).isSponsoredDisabled()) {
+-                sponsoredQuery = null;
+-            } else {
+-                final TLRPC.TL_contacts_getSponsoredPeers req = new TLRPC.TL_contacts_getSponsoredPeers();
+-                req.q = sponsoredQuery = query;
+-                sponsoredReqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+-                    sponsoredReqId = 0;
+-                    if (res instanceof TLRPC.TL_contacts_sponsoredPeersEmpty) {
+-                        if (!sponsoredPeers.isEmpty()) {
+-                            sponsoredPeers.clear();
+-                            notifyDataSetChanged();
+-                        }
+-                    } else if (res instanceof TLRPC.TL_contacts_sponsoredPeers) {
+-                        final TLRPC.TL_contacts_sponsoredPeers r = (TLRPC.TL_contacts_sponsoredPeers) res;
+-                        MessagesController.getInstance(currentAccount).putUsers(r.users, true);
+-                        MessagesController.getInstance(currentAccount).putChats(r.chats, true);
+-                        sponsoredPeers.addAll(r.peers);
+-                        notifyDataSetChanged();
+-                    }
+-                }));
+-            }
+-        }
+         if (TextUtils.isEmpty(query)) {
+             filteredRecentQuery = null;
+             searchAdapterHelper.unloadRecentHashtags();
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChannelRecommendationsCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChannelRecommendationsCell.java
+index 343514938..b358bf60a 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChannelRecommendationsCell.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChannelRecommendationsCell.java
+@@ -142,17 +142,18 @@ public class ChannelRecommendationsCell {
+                 i--;
+             }
+         }
+-        loading = chats.isEmpty() || !UserConfig.getInstance(currentAccount).isPremium() && chats.size() == 1;
++        final boolean premiumFeaturesBlocked = MessagesController.getInstance(currentAccount).premiumFeaturesBlocked();
++        loading = chats.isEmpty() || !premiumFeaturesBlocked && !UserConfig.getInstance(currentAccount).isPremium() && chats.size() == 1;
+         if (!loading) {
+             int count = chats.size();
+             if (!UserConfig.getInstance(currentAccount).isPremium() && rec.more > 0) {
+-                count = Math.min(count - 1, MessagesController.getInstance(currentAccount).config.recommendedChannelsLimitDefault.get());
++                count = Math.min(premiumFeaturesBlocked ? count : count - 1, MessagesController.getInstance(currentAccount).config.recommendedChannelsLimitDefault.get());
+             }
+             count = Math.min(count, 10);
+             for (int i = 0; i < count; ++i) {
+                 channels.add(new ChannelBlock(currentAccount, cell, chats.get(i)));
+             }
+-            if (count < chats.size()) {
++            if (!premiumFeaturesBlocked && count < chats.size()) {
+                 TLObject[] _chats = new TLObject[3];
+                 _chats[0] = count >= 0 && count < chats.size() ? chats.get(count) : null;
+                 _chats[1] = count >= 0 && count + 1 < chats.size() ? chats.get(count + 1) : null;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerSetCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerSetCell.java
+index 150020210..06dc95e19 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerSetCell.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Cells/StickerSetCell.java
+@@ -41,6 +41,7 @@ import org.telegram.messenger.ImageLocation;
+ import org.telegram.messenger.LiteMode;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MediaDataController;
++import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+@@ -787,7 +788,7 @@ public class StickerSetCell extends FrameLayout implements Theme.Colorable {
+             cell.premiumButtonView.setOnClickListener(item.clickCallback2);
+             if (set != null && set.set != null && set.set.emojis) {
+                 boolean installed = MediaDataController.getInstance(adapter.currentAccount).isStickerPackInstalled(set.set.id);
+-                boolean unlock = !UserConfig.getInstance(adapter.currentAccount).isPremium();
++                boolean unlock = !MessagesController.getInstance(adapter.currentAccount).premiumFeaturesBlocked() && !UserConfig.getInstance(adapter.currentAccount).isPremium();
+                 if (unlock) {
+                     boolean premium = false;
+                     for (int i = 0; i < set.documents.size(); ++i) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java
+index c72b6273c..633f62445 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java
+@@ -12882,6 +12882,9 @@ public class ChatActivityEnterView extends FrameLayout implements
+                         }
+ 
+                         if (emoji == null || !MessageObject.isFreeEmoji(emoji)) {
++                            if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++                                return true;
++                            }
+                             BulletinFactory.of(parentFragment)
+                                 .createEmojiBulletin(
+                                     emoji,
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiPacksAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiPacksAlert.java
+index 01d30796b..eea325a83 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiPacksAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiPacksAlert.java
+@@ -1467,7 +1467,7 @@ public class EmojiPacksAlert extends BottomSheet implements NotificationCenter.N
+ 
+         @Override
+         public int getItemCount() {
+-            hasDescription = !UserConfig.getInstance(currentAccount).isPremium() && customEmojiPacks.stickerSets != null && customEmojiPacks.stickerSets.size() == 1 && MessageObject.isPremiumEmojiPack(customEmojiPacks.stickerSets.get(0));
++            hasDescription = !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() && !UserConfig.getInstance(currentAccount).isPremium() && customEmojiPacks.stickerSets != null && customEmojiPacks.stickerSets.size() == 1 && MessageObject.isPremiumEmojiPack(customEmojiPacks.stickerSets.get(0));
+             return 1 + (hasDescription ? 1 : 0) + customEmojiPacks.getItemsCount() + Math.max(0, customEmojiPacks.data.length - 1);
+         }
+     }
+@@ -1679,7 +1679,7 @@ public class EmojiPacksAlert extends BottomSheet implements NotificationCenter.N
+ 
+             float endMarginDp = 8;
+             if (!single) {
+-                if (!UserConfig.getInstance(currentAccount).isPremium()) {
++                if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() && !UserConfig.getInstance(currentAccount).isPremium()) {
+                     unlockButtonView = new PremiumButtonView(context, AndroidUtilities.dp(4), false, resourcesProvider);
+                     unlockButtonView.setButton(LocaleController.getString(R.string.Unlock), ev -> {
+                         premiumButtonClicked = SystemClock.elapsedRealtime();
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiView.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiView.java
+index 958ebf4b0..a4822ad5f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiView.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiView.java
+@@ -1407,6 +1407,9 @@ public class EmojiView extends FrameLayout implements
+                     emoticon = MessageObject.findAnimatedEmojiEmoticon(document);
+                 }
+                 if (!MessageObject.isFreeEmoji(document) && !UserConfig.getInstance(currentAccount).isPremium() && !(delegate != null && delegate.isUserSelf()) && !allowEmojisForNonPremium && !isGroupEmojis) {
++                    if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++                        return;
++                    }
+                     showBottomTab(false, true);
+                     BulletinFactory factory = fragment != null ? BulletinFactory.of(fragment) : BulletinFactory.of(bulletinContainer, resourcesProvider);
+                     if (premiumBulletin || fragment == null) {
+@@ -4311,7 +4314,7 @@ public class EmojiView extends FrameLayout implements
+             int state = BUTTON_STATE_EMPTY;
+             boolean installed = pack.installed || installedEmojiSets.contains(pack.set.id);
+             if (!pack.free && !UserConfig.getInstance(currentAccount).isPremium() && !allowEmojisForNonPremium) {
+-                state = BUTTON_STATE_LOCKED;
++                state = MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() ? BUTTON_STATE_EMPTY : BUTTON_STATE_LOCKED;
+             } else if (pack.featured) {
+                 if (installed) {
+                     state = BUTTON_STATE_REMOVE;
+@@ -10483,4 +10486,4 @@ public class EmojiView extends FrameLayout implements
+             setFoundPackButtonText(view, stickerSet, set, sticker, isEmoji, true);
+         });
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/GiftPremiumBottomSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/GiftPremiumBottomSheet.java
+index 112d71b0f..403cd9135 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/GiftPremiumBottomSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/GiftPremiumBottomSheet.java
+@@ -297,7 +297,17 @@ public class GiftPremiumBottomSheet extends BottomSheetWithRecyclerListView impl
+         }
+     }
+ 
++    @Override
++    public void show() {
++        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
++            super.show();
++        }
++    }
++
+     private void onGiftPremium() {
++        if (MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
++            return;
++        }
+         GiftTier tier = giftTiers.get(selectedTierIndex);
+         if (BuildVars.useInvoiceBilling()) {
+             if (getBaseFragment().getParentActivity() instanceof LaunchActivity) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumFeatureBottomSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumFeatureBottomSheet.java
+index d4bd0eb5e..1797910a6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumFeatureBottomSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumFeatureBottomSheet.java
+@@ -40,6 +40,7 @@ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SvgHelper;
++import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.UserConfig;
+ import org.telegram.ui.ActionBar.ActionBar;
+ import org.telegram.ui.ActionBar.BaseFragment;
+@@ -583,8 +584,15 @@ public class PremiumFeatureBottomSheet extends BottomSheet implements Notificati
+         }
+     }
+ 
++    public boolean canShowFeature() {
++        return startType == PremiumPreviewFragment.FEATURE_GIFTS || !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked();
++    }
++
+     @Override
+     public void show() {
++        if (!canShowFeature()) {
++            return;
++        }
+         super.show();
+         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 16);
+     }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumPreviewBottomSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumPreviewBottomSheet.java
+index 1aaea5a0e..459b65cad 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumPreviewBottomSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/Premium/PremiumPreviewBottomSheet.java
+@@ -140,7 +140,9 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
+         this.giftTier = gift;
+         this.gift = stargift;
+         dummyCell = new PremiumFeatureCell(getContext());
+-        PremiumPreviewFragment.fillPremiumFeaturesList(premiumFeatures, currentAccount, false);
++        if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++            PremiumPreviewFragment.fillPremiumFeaturesList(premiumFeatures, currentAccount, false);
++        }
+ 
+         if (UserConfig.getInstance(currentAccount).isPremium()) {
+             buttonContainer.setVisibility(View.GONE);
+@@ -167,8 +169,10 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
+             onAdditionItemClicked(view);
+         });
+ 
+-        MediaDataController.getInstance(currentAccount).preloadPremiumPreviewStickers();
+-        PremiumPreviewFragment.sentShowScreenStat("profile");
++        if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++            MediaDataController.getInstance(currentAccount).preloadPremiumPreviewStickers();
++            PremiumPreviewFragment.sentShowScreenStat("profile");
++        }
+ 
+         fireworksOverlay = new FireworksOverlay(getContext());
+         container.addView(fireworksOverlay, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+@@ -187,7 +191,7 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
+         rowCount += premiumFeatures.size();
+         featuresEndRow = rowCount;
+         sectionRow = rowCount++;
+-        if (!UserConfig.getInstance(currentAccount).isPremium() && true) {
++        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked() && !UserConfig.getInstance(currentAccount).isPremium()) {
+             buttonRow = rowCount++;
+         }
+     }
+@@ -242,7 +246,7 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
+         buttonDivider.getLayoutParams().height = 1;
+         AndroidUtilities.updateViewVisibilityAnimated(buttonDivider, true, 1f, false);
+ 
+-        if (!UserConfig.getInstance(currentAccount).isPremium() && needDefaultPremiumBtn()) {
++        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked() && !UserConfig.getInstance(currentAccount).isPremium() && needDefaultPremiumBtn()) {
+             buttonContainer.addView(premiumButtonView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.CENTER_VERTICAL, 16, 0, 16, 0));
+             ThemeBind.backgroundColor(buttonContainer, Theme.key_dialogBackground, resourcesProvider);
+             containerView.addView(buttonContainer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 68, Gravity.BOTTOM));
+@@ -718,8 +722,15 @@ public class PremiumPreviewBottomSheet extends BottomSheetWithRecyclerListView i
+         totalGradientHeight = yOffset;
+     }
+ 
++    public boolean canShowPreview() {
++        return getClass() != PremiumPreviewBottomSheet.class || gift != null || isEmojiStatus || !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked();
++    }
++
+     @Override
+     public void show() {
++        if (!canShowPreview()) {
++            return;
++        }
+         super.show();
+         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.stopAllHeavyOperations, 4);
+         if (animateConfetti) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/Reactions/CustomEmojiReactionsWindow.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/Reactions/CustomEmojiReactionsWindow.java
+index fb10dd103..cc163bf75 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/Reactions/CustomEmojiReactionsWindow.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/Reactions/CustomEmojiReactionsWindow.java
+@@ -45,6 +45,7 @@ import org.telegram.messenger.FileLog;
+ import org.telegram.messenger.ImageReceiver;
+ import org.telegram.messenger.LiteMode;
+ import org.telegram.messenger.LocaleController;
++import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SharedConfig;
+@@ -212,6 +213,9 @@ public class CustomEmojiReactionsWindow {
+             @Override
+             protected void onEmojiSelected(View emojiView, Long documentId, TLRPC.Document document, TL_stars.TL_starGiftUnique gift, Integer until) {
+                 if (baseFragment != null && !reactionsContainerLayout.channelReactions && reactionsContainerLayout.getWindowType() != SelectAnimatedEmojiDialog.TYPE_STICKER_SET_EMOJI && !UserConfig.getInstance(baseFragment.getCurrentAccount()).isPremium()) {
++                    if (MessagesController.getInstance(baseFragment.getCurrentAccount()).premiumFeaturesBlocked()) {
++                        return;
++                    }
+                     try {
+                         windowView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                     } catch (Exception ignored) {}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
+index 991e2069b..a4717f426 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
+@@ -1458,7 +1458,12 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
+     }
+ 
+     public void showDownloads() {
+-        setPosition((expandedPublicPosts ? 1 : 0) + 5);
++        for (int i = 0; i < viewPagerAdapter.items.size(); i++) {
++            if (viewPagerAdapter.items.get(i).type == ViewPagerAdapter.DOWNLOADS_TYPE) {
++                setPosition(i);
++                return;
++            }
++        }
+     }
+ 
+     public int getPositionForType(int initialSearchType) {
+@@ -1539,7 +1544,9 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
+             }
+             items.add(new Item(CHANNELS_TYPE));
+             items.add(new Item(BOTS_TYPE));
+-            items.add(new Item(POSTS_TYPE));
++            if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++                items.add(new Item(POSTS_TYPE));
++            }
+             if (!showOnlyDialogsAdapter) {
+                 Item item = new Item(FILTER_TYPE);
+                 item.filterIndex = 0;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
+index bc4aaa8f9..66d1ee20f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
+@@ -10126,7 +10126,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                     }
+                 }
+             }
+-            more = chats.isEmpty() || UserConfig.getInstance(profileActivity.getCurrentAccount()).isPremium() ? 0 : rec.more;
++            more = chats.isEmpty() || MessagesController.getInstance(profileActivity.getCurrentAccount()).premiumFeaturesBlocked() || UserConfig.getInstance(profileActivity.getCurrentAccount()).isPremium() ? 0 : rec.more;
+             if (notify) {
+                 notifyDataSetChanged();
+             }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/StickersAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/StickersAlert.java
+index a4207d068..62f32f9e3 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/StickersAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/StickersAlert.java
+@@ -1565,7 +1565,7 @@ public class StickersAlert extends BottomSheet implements NotificationCenter.Not
+             }
+             layoutManager.setSpanCount(adapter.stickersPerRow);
+ 
+-            if (stickerSet != null && stickerSet.set != null && stickerSet.set.emojis && !UserConfig.getInstance(currentAccount).isPremium() && customButtonDelegate == null) {
++            if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() && stickerSet != null && stickerSet.set != null && stickerSet.set.emojis && !UserConfig.getInstance(currentAccount).isPremium() && customButtonDelegate == null) {
+                 boolean hasPremiumEmoji = false;
+                 if (stickerSet.documents != null) {
+                     for (int i = 0; i < stickerSet.documents.size(); ++i) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ContentPreviewViewer.java b/TMessagesProj/src/main/java/org/telegram/ui/ContentPreviewViewer.java
+index 94a3cd09b..1174e0074 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ContentPreviewViewer.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ContentPreviewViewer.java
+@@ -727,6 +727,9 @@ public class ContentPreviewViewer {
+                 containerView.invalidate();
+             } else if (currentContentType == CONTENT_TYPE_STICKER) {
+                 if (MessageObject.isPremiumSticker(currentDocument) && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
++                    if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++                        return;
++                    }
+                     showUnlockPremiumView();
+                     menuVisible = true;
+                     containerView.invalidate();
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftRecipientSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftRecipientSheet.java
+index e742ddd26..be7160a1b 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftRecipientSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftRecipientSheet.java
+@@ -381,10 +381,12 @@ public class GiftRecipientSheet extends BottomSheetWithRecyclerListView implemen
+         contactsLetters.addAll(ContactsController.getInstance(currentAccount).sortedUsersSectionsArray);
+         hints.addAll(MediaDataController.getInstance(currentAccount).hints);
+         if (!stars && multiSelect == null && transfer == null) {
+-            BoostRepository.loadGiftOptions(currentAccount, null, options -> {
+-                paymentOptions.clear();
+-                paymentOptions.addAll(options);
+-            });
++            if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
++                BoostRepository.loadGiftOptions(currentAccount, null, options -> {
++                    paymentOptions.clear();
++                    paymentOptions.addAll(options);
++                });
++            }
+             StarsController.getInstance(currentAccount).loadStarGifts();
+         }
+         created = true;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java
+index 4d611fbd4..42bb873e8 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java
+@@ -1070,6 +1070,9 @@ public class GiftSheet extends BottomSheetWithRecyclerListView implements Notifi
+ 
+     private void updatePremiumTiers() {
+         premiumTiers.clear();
++        if (MessagesController.getInstance(currentAccount).premiumPurchaseBlocked()) {
++            return;
++        }
+         if (premiumTiers.isEmpty() && options != null && !options.isEmpty()) {
+             List<QueryProductDetailsParams.Product> products = new ArrayList<>();
+             long pricePerMonthMax = 0;
+@@ -1163,7 +1166,7 @@ public class GiftSheet extends BottomSheetWithRecyclerListView implements Notifi
+         tabsShown = false;
+         premiumShown = false;
+         boolean pushedTopView = false;
+-        if (!self && dialogId >= 0 && !(userSettings != null && userSettings.disallow_premium_gifts)) {
++        if (!MessagesController.getInstance(currentAccount).premiumPurchaseBlocked() && !self && dialogId >= 0 && !(userSettings != null && userSettings.disallow_premium_gifts)) {
+             items.add(UItem.asCustom(topView));
+             pushedTopView = true;
+             premiumShown = true;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index 37024f345..92e83afcc 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -146,7 +146,6 @@ import org.telegram.utils.pip.PipCoordinator;
+ import org.telegram.messenger.utils.FrameMetricsOverlayView;
+ import org.telegram.messenger.utils.LeakDetector;
+ import org.telegram.messenger.utils.WindowVisibilityManager;
+-import org.telegram.messenger.video.VideoAds;
+ import org.telegram.messenger.voip.CallAudioDevice;
+ import org.telegram.messenger.voip.VideoCapturerDevice;
+ import org.telegram.messenger.voip.VoIPGroupNotification;
+@@ -5782,7 +5781,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+                     Bundle args = new Bundle();
+                     if (resolvedLink.peer instanceof TLRPC.TL_peerUser) {
+                         args.putLong("user_id", resolvedLink.peer.user_id);
+-                    } else if (resolvedLink.peer instanceof TLRPC.TL_peerChat || resolvedLink.peer instanceof TLRPC.TL_peerChannel) {
++                    } else if (resolvedLink.peer instanceof TLRPC.TL_peerChat) {
++                        args.putLong("chat_id", resolvedLink.peer.chat_id);
++                    } else if (resolvedLink.peer instanceof TLRPC.TL_peerChannel) {
+                         args.putLong("chat_id", resolvedLink.peer.channel_id);
+                     }
+                     ChatActivity chatActivity = new ChatActivity(args);
+@@ -7356,7 +7357,6 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+             }
+         }
+         Bulletin.removeDelegate(frameLayout);
+-        VideoAds.dropCache();
+ 
+         clearFragments();
+         super.onDestroy();
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/NewsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/NewsActivity.java
+index 2e15146f0..414c1f8d1 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/NewsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/NewsActivity.java
+@@ -2491,13 +2491,6 @@ public class NewsActivity extends BaseFragment implements MainTabsActivity.TabFr
+ 
+     /** The tab's next ads, asked for alongside its posts (a no-op while some wait or the server had none this session). */
+     private void requestAds(int page) {
+-        NewsAds.Queue queue = adQueue(page);
+-        if (queue == null || destroyed || NewsAds.getDesign() == NewsAds.DESIGN_OFF) return;
+-        queue.load(classGuid, () -> {
+-            if (destroyed) return;
+-            FeedState state = feeds[page];
+-            if (state.list != null) state.list.post(() -> placeAds(page));
+-        });
+     }
+ 
+     /**
+@@ -2509,70 +2502,6 @@ public class NewsActivity extends BaseFragment implements MainTabsActivity.TabFr
+      * to the last one.
+      */
+     private void placeAds(int page) {
+-        NewsAds.Queue queue = adQueue(page);
+-        FeedState state = feeds[page];
+-        if (queue == null || destroyed || state.list == null || !state.loaded || state.loading && state.refreshing || state.error) return;
+-        if (NewsAds.getDesign() == NewsAds.DESIGN_OFF || isMorphRunning()) return;
+-        UniversalRecyclerView list = state.list;
+-        int screen = list.getHeight();
+-        if (screen <= 0) return;
+-
+-        // The posts on screen, and their heights.
+-        HashMap<String, View> laidOut = new HashMap<>();
+-        for (int i = 0; i < list.getChildCount(); i++) {
+-            View child = list.getChildAt(i);
+-            if (!(child instanceof FeedItemCell) || ((FeedItemCell) child).getMessage() == null) continue;
+-            String key = readKey(((FeedItemCell) child).getMessage().messageOwner);
+-            laidOut.put(key, child);
+-            state.heights.put(key, child.getHeight());
+-        }
+-        ArrayList<String> posts = new ArrayList<>();
+-        for (Object object : state.items) if (object instanceof MessageObject) posts.add(readKey(((MessageObject) object).messageOwner));
+-        if (posts.isEmpty()) return;
+-        int lastLaidOut = -1;
+-        for (int i = posts.size() - 1; i >= 0 && lastLaidOut < 0; i--) if (laidOut.containsKey(posts.get(i))) lastLaidOut = i;
+-        // A post never laid out (the list jumped past it) counts as long as an average one.
+-        float estimate = 0;
+-        for (Integer h : state.heights.values()) estimate += h;
+-        estimate = state.heights.isEmpty() ? screen / 4f : estimate / state.heights.size();
+-
+-        boolean changed = false;
+-        while (!queue.pending.isEmpty()) {
+-            NewsAds.Ad last = queue.lastPlaced();
+-            int lastIndex = last == null ? -1 : posts.indexOf(last.afterKey);
+-            if (last != null && lastIndex < 0) break; // its post left the feed: nothing to count from
+-            int from = lastIndex + (last == null ? queue.firstAfterPosts : queue.postsBetween);
+-            // After the first ad, the feed's end leaves the rest unshown: an ad stands between posts.
+-            int end = last != null && state.endReached ? posts.size() - 1 : posts.size();
+-            int anchor = -1;
+-            float gap = 0;
+-            for (int k = lastIndex + 1; k < end; k++) {
+-                View view = laidOut.get(posts.get(k));
+-                boolean below = view == null && k > lastLaidOut;
+-                // The gap after an ad is measured: wait until its posts are laid out.
+-                if (below && last != null) break;
+-                Integer height = view != null ? Integer.valueOf(view.getHeight()) : state.heights.get(posts.get(k));
+-                gap += height != null ? height : estimate;
+-                if (k < from || last != null && gap < 2 * screen) continue;
+-                if (view != null ? view.getBottom() < screen : !below) continue; // it would appear in sight, or behind the user
+-                anchor = k;
+-                break;
+-            }
+-            if (anchor < 0 && last == null && state.endReached) {
+-                // The feed ended before an ad could be shown: the first one stands at its bottom.
+-                anchor = Math.min(from, posts.size() - 1);
+-            }
+-            if (anchor < 0) break;
+-            NewsAds.Ad ad = queue.pending.remove(0);
+-            ad.afterKey = posts.get(anchor);
+-            queue.placed.add(ad);
+-            changed = true;
+-        }
+-        if (changed) update(state);
+-
+-        // Out of ads: more once the user has reached the last one.
+-        NewsAds.Ad last = queue.lastPlaced();
+-        if (queue.pending.isEmpty() && (last == null || posts.indexOf(last.afterKey) <= lastLaidOut && !state.endReached)) requestAds(page);
+     }
+ 
+     /** An ad at least half on screen is viewed, once. */
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/PaymentFormActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/PaymentFormActivity.java
+index e7b4a27db..4427743b6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/PaymentFormActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/PaymentFormActivity.java
+@@ -3261,6 +3261,14 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
+ 
+     @Override
+     public boolean onFragmentCreate() {
++        if (getMessagesController().premiumPurchaseBlocked()) {
++            String premiumBot = getMessagesController().config.premiumBotUsername.get();
++            String premiumSlug = getMessagesController().config.premiumInvoiceSlug.get();
++            if ((invoiceSlug == null && botUser != null && botUser.username != null && botUser.username.equalsIgnoreCase(premiumBot))
++                    || (invoiceSlug != null && premiumSlug != null && invoiceSlug.equals(premiumSlug))) {
++                return false;
++            }
++        }
+         NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.twoStepPasswordChanged);
+         NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.didRemoveTwoStepPassword);
+         if (currentStep != STEP_CHECKOUT || isCheckoutPreview) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java b/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
+index 6ff5c092c..f835dcc3c 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
+@@ -208,7 +208,6 @@ import org.telegram.utils.pip.PipSession;
+ import org.telegram.utils.pip.PipTextureView;
+ import org.telegram.messenger.utils.WindowVisibilityManager;
+ import org.telegram.messenger.video.OldVideoPlayerRewinder;
+-import org.telegram.messenger.video.VideoAds;
+ import org.telegram.messenger.video.VideoFramesRewinder;
+ import org.telegram.messenger.video.VideoPlayerRewinder;
+ import org.telegram.tgnet.ConnectionsManager;
+@@ -1998,7 +1997,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+     private boolean editing;
+     private boolean fancyShadows;
+     private MessageObject currentMessageObject;
+-    private VideoAds ads;
+     private ArrayList<VideoPlayer.Quality> currentPlayingVideoQualityFiles;
+     private Uri currentPlayingVideoFile;
+     private EditState editState = new EditState();
+@@ -5350,10 +5348,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+                     }
+                     closePhoto(false, false);
+                     currentMessageObject = null;
+-                    if (ads != null) {
+-                        ads.stop();
+-                        ads = null;
+-                    }
+                 } else if (id == gallery_menu_create_sticker) {
+                     if (parentFragment == null || placeProvider == null) return;
+                     if (currentMessageObject == null || currentMessageObject.messageOwner == null) return;
+@@ -10576,9 +10570,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+         if (videoPlayer == null && (photoViewerWebView == null || !photoViewerWebView.isControllable())) {
+             return;
+         }
+-        if (ads != null) {
+-            ads.setWaitingPaused(!playWhenReady || playbackState != ExoPlayer.STATE_READY);
+-        }
+         if (photoViewerWebView != null && photoViewerWebView.isControllable() && !playWhenReady) {
+             toggleActionBar(true, true);
+         }
+@@ -14389,10 +14380,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+         secureDocuments.clear();
+         ownImagesArrLocals.clear();
+         imagesArrLocals = ownImagesArrLocals;
+-        if (ads != null) {
+-            ads.stop();
+-            ads = null;
+-        }
+         if (blurManager != null) {
+             blurManager.resetBitmap();
+         }
+@@ -16187,28 +16174,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+             if (sameImage) {
+                 newMessageObject.putInDownloadsStore = currentMessageObject.putInDownloadsStore;
+             }
+-            if (ads == null || newMessageObject == null || currentMessageObject != null && currentMessageObject.getDialogId() != newMessageObject.getDialogId()) {
+-                if (ads != null) {
+-                    ads.stop();
+-                    ads = null;
+-                }
+-                if (newMessageObject != null) {
+-                    ads = VideoAds.make(newMessageObject.currentAccount, newMessageObject.getDialogId(), newMessageObject.getId(), BulletinFactory.of(containerView, resourcesProvider));
+-                    ads.setWaitingPaused(videoPlayer == null || videoPlayer.isPlaying() && videoPlayer.getPlaybackState() == ExoPlayer.STATE_READY);
+-                    ads.setPauseOnPopupCallback(() -> {
+-                        if (ads.isPopupShown()) {
+-                            ads.videoWasPlaying = videoPlayer == null ? true : videoPlayer.isPlaying();
+-                            if (videoPlayer != null) {
+-                                videoPlayer.pause();
+-                            }
+-                        } else {
+-                            if (videoPlayer != null && ads.videoWasPlaying) {
+-                                videoPlayer.play();
+-                            }
+-                        }
+-                    });
+-                }
+-            }
+             currentMessageObject = newMessageObject;
+             if (newMessageObject != null) {
+                 newMessageObject.openedInViewer = true;
+@@ -19227,10 +19192,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+         currentPageBlock = null;
+         currentPathObject = null;
+         dialogPhotos = null;
+-        if (ads != null) {
+-            ads.stop();
+-            ads = null;
+-        }
+         if (videoPlayerControlFrameLayout != null) {
+             setVideoPlayerControlVisible(false, false);
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java b/TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java
+index 550ad3902..2ec7dee21 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java
+@@ -1137,6 +1137,10 @@ public class PremiumPreviewFragment extends BaseFragment implements Notification
+     }
+ 
+     public static void buyPremium(BaseFragment fragment, SubscriptionTier tier, String source, boolean forcePremium, BillingFlowParams.SubscriptionUpdateParams updateParams) {
++        final int account = fragment == null ? UserConfig.selectedAccount : fragment.getCurrentAccount();
++        if (MessagesController.getInstance(account).premiumPurchaseBlocked()) {
++            return;
++        }
+         if (BuildVars.IS_BILLING_UNAVAILABLE) {
+             if (fragment == null) {
+                 new PremiumNotAvailableBottomSheet(fragment).show();
+@@ -1145,7 +1149,6 @@ public class PremiumPreviewFragment extends BaseFragment implements Notification
+             }
+             return;
+         }
+-        final int account = fragment == null ? UserConfig.selectedAccount : fragment.getCurrentAccount();
+         if (MessagesController.getInstance(account).isFrozen()) {
+             AccountFrozenAlert.show(account);
+             return;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+index d83362cfa..cecbdd6cf 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+@@ -10492,7 +10492,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                     avatarImage.setHasStories(needInsetForStories());
+                 }
+                 if (chatId != 0) {
+-                    boolean gift = !BuildVars.IS_BILLING_UNAVAILABLE && !getMessagesController().premiumPurchaseBlocked() && chatInfo != null && chatInfo.stargifts_available;
++                    boolean gift = !BuildVars.IS_BILLING_UNAVAILABLE && getMessagesController().starsPurchaseAvailable() && chatInfo != null && chatInfo.stargifts_available;
+                     otherItem.setSubItemShown(gift_premium, gift);
+                     if (actionsView != null) {
+                         actionsView.set(ProfileActionsView.KEY_GIFT, gift);
+@@ -11886,7 +11886,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+         }
+         fetchUsersFromChannelInfo();
+         if (chatId != 0) {
+-            boolean gift = !BuildVars.IS_BILLING_UNAVAILABLE && !getMessagesController().premiumPurchaseBlocked() && chatInfo != null && chatInfo.stargifts_available;
++            boolean gift = !BuildVars.IS_BILLING_UNAVAILABLE && getMessagesController().starsPurchaseAvailable() && chatInfo != null && chatInfo.stargifts_available;
+             otherItem.setSubItemShown(gift_premium, gift);
+             if (actionsView != null) {
+                 actionsView.set(ProfileActionsView.KEY_GIFT, gift);
+@@ -12231,7 +12231,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                 if (!getMessagesController().premiumFeaturesBlocked()) {
+                     businessRow = rowCount++;
+                 }
+-                if (!getMessagesController().premiumPurchaseBlocked()) {
++                if (getMessagesController().starsPurchaseAvailable()) {
+                     premiumGiftingRow = rowCount++;
+                 }
+                 if (premiumRow >= 0 || starsRow >= 0 || tonRow >= 0 || businessRow >= 0 || premiumGiftingRow >= 0) {
+@@ -13721,7 +13721,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                     otherItem.addSubItem(delete_contact, R.drawable.msg_delete, LocaleController.getString(R.string.DeleteContact));
+                 }
+                 if (!UserObject.isDeleted(user) && !isBot && currentEncryptedChat == null && !userBlocked && userId != 333000 && userId != 777000 && userId != 42777) {
+-                    if (!BuildVars.IS_BILLING_UNAVAILABLE && !user.self && !user.bot && !MessagesController.isSupportUser(user) && !getMessagesController().premiumPurchaseBlocked()) {
++                    if (!BuildVars.IS_BILLING_UNAVAILABLE && !user.self && !user.bot && !MessagesController.isSupportUser(user) && getMessagesController().starsPurchaseAvailable()) {
+                         StarsController.getInstance(currentAccount).loadStarGifts();
+                         otherItem.addSubItem(gift_premium, R.drawable.msg_gift_premium, LocaleController.getString(R.string.ProfileSendAGift));
+                         giftAction = true;
+@@ -13831,7 +13831,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                     if (NekoConfig.channelAlias.Bool()){
+                         otherItem.addSubItem(aliasChannelName, R.drawable.profile_admin, LocaleController.getString( R.string.setChannelAliasName));
+                     }
+-                    if (!BuildVars.IS_BILLING_UNAVAILABLE && !getMessagesController().premiumPurchaseBlocked()) {
++                    if (!BuildVars.IS_BILLING_UNAVAILABLE && getMessagesController().starsPurchaseAvailable()) {
+                         StarsController.getInstance(currentAccount).loadStarGifts();
+                         otherItem.addSubItem(gift_premium, R.drawable.msg_gift_premium, LocaleController.getString(R.string.ProfileSendAGiftToChannel));
+                         otherItem.setSubItemShown(gift_premium, chatInfo != null && chatInfo.stargifts_available);
+@@ -14985,7 +14985,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                                     isTopic || bizHoursRow != -1 || bizLocationRow != -1
+                             );
+ 
+-                            containsGift = !myProfile && today && !getMessagesController().premiumPurchaseBlocked();
++                            containsGift = !myProfile && today && getMessagesController().starsPurchaseAvailable();
+                         }
+                     } else if (position == phoneRow) {
+                         String text;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ReactionsDoubleTapManageActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ReactionsDoubleTapManageActivity.java
+index 454ef80d4..c0d0f3bed 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ReactionsDoubleTapManageActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ReactionsDoubleTapManageActivity.java
+@@ -373,6 +373,11 @@ public class ReactionsDoubleTapManageActivity extends BaseFragment implements No
+     }
+ 
+     private List<TLRPC.TL_availableReaction> getAvailableReactions() {
++        if (getMessagesController().premiumFeaturesBlocked()) {
++            ArrayList<TLRPC.TL_availableReaction> reactions = new ArrayList<>(getMediaDataController().getReactionsList());
++            reactions.removeIf(reaction -> reaction.premium);
++            return reactions;
++        }
+         return getMediaDataController().getReactionsList();
+     }
+ 
+@@ -422,4 +427,4 @@ public class ReactionsDoubleTapManageActivity extends BaseFragment implements No
+     protected RecyclerListView getListViewForSimpleGlass() {
+         return listView;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SelectAnimatedEmojiDialog.java b/TMessagesProj/src/main/java/org/telegram/ui/SelectAnimatedEmojiDialog.java
+index 65e15f852..046a239a4 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SelectAnimatedEmojiDialog.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SelectAnimatedEmojiDialog.java
+@@ -1869,6 +1869,10 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
+                     for (ArrayList<TLRPC.Document> array : emojiArrays) {
+                         stickersSearchResult.addAll(array);
+                     }
++                    if (type == TYPE_EFFECTS && MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++                        searchResult.removeIf(reaction -> reaction.premium);
++                        searchResultStickers.removeIf(reaction -> reaction.premium);
++                    }
+                     searchAdapter.updateRows(!firstSearch);
+                 });
+ 
+@@ -2780,8 +2784,8 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
+                 if (packIndex >= 0 && packIndex < packs.size()) {
+                     EmojiView.EmojiPack pack = packs.get(packIndex);
+                     if (pack != null) {
+-                        button.set(pack.set.title, !pack.free && !UserConfig.getInstance(currentAccount).isPremium(), pack.installed, e -> {
+-                            if (!pack.free && !UserConfig.getInstance(currentAccount).isPremium()) {
++                        button.set(pack.set.title, !MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() && !pack.free && !UserConfig.getInstance(currentAccount).isPremium(), pack.installed, e -> {
++                            if (!MessagesController.getInstance(currentAccount).premiumFeaturesBlocked() && !pack.free && !UserConfig.getInstance(currentAccount).isPremium()) {
+                                 BaseFragment fragment = LaunchActivity.getLastFragment();
+                                 if (fragment != null) {
+                                     fragment.showDialog(new PremiumFeatureBottomSheet(baseFragment, getContext(), currentAccount, PremiumPreviewFragment.PREMIUM_FEATURE_ANIMATED_EMOJI, false));
+@@ -3869,6 +3873,9 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
+             topReactionsStartRow = totalCount;
+             ArrayList<ReactionsLayoutInBubble.VisibleReaction> stickers = null;
+             ArrayList<ReactionsLayoutInBubble.VisibleReaction> tmp = new ArrayList<>(recentReactionsToSet);
++            if (type == TYPE_EFFECTS && MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++                tmp.removeIf(reaction -> reaction.premium);
++            }
+             if (type == TYPE_STICKER_SET_EMOJI && tmp.size() > 8) {
+                 tmp.subList(8, tmp.size()).clear();
+             } else if (type == TYPE_EFFECTS) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+index f130331da..e42866f81 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+@@ -877,7 +877,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+         if (!getMessagesController().premiumFeaturesBlocked()) {
+             items.add(SettingCell.Factory.of(15, 0xFFF45255, 0xFFDF3955, R.drawable.settings_business, getString(R.string.TelegramBusiness)));
+         }
+-        if (!getMessagesController().premiumPurchaseBlocked()) {
++        if (getMessagesController().starsPurchaseAvailable()) {
+             items.add(SettingCell.Factory.of(16, 0xFFF38B31, 0xFFE26314, R.drawable.settings_gift, getString(R.string.SendAGift)));
+         }
+         if (items.get(items.size() - 1).viewType != UniversalAdapter.VIEW_TYPE_SHADOW)
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/TopicCreateFragment.java b/TMessagesProj/src/main/java/org/telegram/ui/TopicCreateFragment.java
+index 456f393bb..a16d221e3 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/TopicCreateFragment.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/TopicCreateFragment.java
+@@ -553,6 +553,9 @@ public class TopicCreateFragment extends BaseFragment {
+         }
+ 
+         if (!free && docId != 0 && !getUserConfig().isPremium()) {
++            if (getMessagesController().premiumFeaturesBlocked()) {
++                return;
++            }
+             TLRPC.Document emoji = AnimatedEmojiDrawable.findDocument(currentAccount, documentId);
+             if (emoji != null) {
+                 BulletinFactory.of(this)
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/bots/SetupEmojiStatusSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/bots/SetupEmojiStatusSheet.java
+index 857261595..b7c3c5ca7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/bots/SetupEmojiStatusSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/bots/SetupEmojiStatusSheet.java
+@@ -56,6 +56,10 @@ public class SetupEmojiStatusSheet {
+ 
+     public static void show(int currentAccount, TLRPC.User bot, long document_id, int duration, Utilities.Callback2<String, TLRPC.Document> whenDone) {
+         if (whenDone == null) return;
++        if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++            whenDone.run("USER_DECLINED", null);
++            return;
++        }
+ 
+         final TLRPC.Document emoji_document = AnimatedEmojiDrawable.findDocument(currentAccount, document_id);
+         if (emoji_document != null) {
+@@ -72,6 +76,10 @@ public class SetupEmojiStatusSheet {
+ 
+     public static void show(int currentAccount, TLRPC.User bot, TLRPC.Document document, int duration, Utilities.Callback<String> whenDone) {
+         if (whenDone == null) return;
++        if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++            whenDone.run("USER_DECLINED");
++            return;
++        }
+         if (document == null || document instanceof TLRPC.TL_documentEmpty) {
+             whenDone.run("SUGGESTED_EMOJI_INVALID");
+             return;
+@@ -178,6 +186,11 @@ public class SetupEmojiStatusSheet {
+     }
+ 
+     public static void askPermission(int currentAccount, long botId, Utilities.Callback2<Boolean, String> whenDone) {
++        if (whenDone == null) return;
++        if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++            whenDone.run(false, "cancelled");
++            return;
++        }
+         final TLRPC.User bot = MessagesController.getInstance(currentAccount).getUser(botId);
+         final TLRPC.UserFull botFull = MessagesController.getInstance(currentAccount).getUserFull(botId);
+         if (botFull == null) {
+@@ -197,6 +210,10 @@ public class SetupEmojiStatusSheet {
+ 
+     public static void askPermission(int currentAccount, TLRPC.User bot, TLRPC.UserFull botFull, Utilities.Callback2<Boolean, String> whenDone) {
+         if (whenDone == null) return;
++        if (MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
++            whenDone.run(false, "cancelled");
++            return;
++        }
+ 
+         if (botFull.bot_can_manage_emoji_status) {
+             whenDone.run(false, "allowed");
+diff --git a/TMessagesProj/src/main/java/tw/nekomimi/nekogram/NekoConfig.java b/TMessagesProj/src/main/java/tw/nekomimi/nekogram/NekoConfig.java
+index 3ba17e046..8f9d74e8b 100644
+--- a/TMessagesProj/src/main/java/tw/nekomimi/nekogram/NekoConfig.java
++++ b/TMessagesProj/src/main/java/tw/nekomimi/nekogram/NekoConfig.java
+@@ -199,11 +199,17 @@ public class NekoConfig {
+     public static ConfigItem mapDriftingFixForGoogleMaps = addConfig("mapDriftingFixForGoogleMaps", configTypeBool, true);
+ 
+     // priv branch changes
+-    public static ConfigItem localPremium = addConfig("localPremium", configTypeBool, false);
++    public static final ConfigItem localPremium = new ConfigItem("localPremium", configTypeBool, false) {
++        @Override
++        public boolean Bool() {
++            return false;
++        }
++    };
+ 
+     public static ConfigItem localeToDBC = addConfig("LocaleToDBC", configTypeBool, false);
+ 
+     static {
++        localPremium.value = false;
+         loadConfig(false);
+         checkMigrate(false);
+     }
+diff --git a/TMessagesProj/src/main/java/tw/nekomimi/nekogram/settings/NekoExperimentalSettingsActivity.java b/TMessagesProj/src/main/java/tw/nekomimi/nekogram/settings/NekoExperimentalSettingsActivity.java
+index a1d7a4a5f..f5e02dfae 100644
+--- a/TMessagesProj/src/main/java/tw/nekomimi/nekogram/settings/NekoExperimentalSettingsActivity.java
++++ b/TMessagesProj/src/main/java/tw/nekomimi/nekogram/settings/NekoExperimentalSettingsActivity.java
+@@ -68,7 +68,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoXSettingsActivity
+     private final CellGroup a = cellGroup = new CellGroup(this);
+ 
+     private final AbstractConfigCell header1 = cellGroup.appendCell(new ConfigCellHeader(LocaleController.getString("Experiment")));
+-    private final AbstractConfigCell localPremiumRow = cellGroup.appendCell(new ConfigCellTextCheck(NekoConfig.localPremium));
+ //    private final AbstractConfigCell useSystemEmojiRow = cellGroup.appendCell(new ConfigCellTextCheck(NekoConfig.useSystemEmoji));
+ //    private final AbstractConfigCell useCustomEmojiRow = cellGroup.appendCell(new ConfigCellTextCheck(NekoConfig.useCustomEmoji));
+     private final AbstractConfigCell localQuoteColorRow = cellGroup.appendCell(new ConfigCellTextCheck(NaConfig.INSTANCE.getUseLocalQuoteColor()));
+@@ -111,8 +110,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoXSettingsActivity
+                     LocaleController.getString(R.string.PlayerDecoderPerferHW),
+             }, null));
+     private final AbstractConfigCell enhancedVideoBitrateRow = cellGroup.appendCell(new ConfigCellTextCheck(NaConfig.INSTANCE.getEnhancedVideoBitrate()));
+-    private final AbstractConfigCell hideProxySponsorChannelRow = cellGroup.appendCell(new ConfigCellTextCheck(NekoConfig.hideProxySponsorChannel));
+-    private final AbstractConfigCell hideSponsoredMessageRow = cellGroup.appendCell(new ConfigCellTextCheck(NekoConfig.hideSponsoredMessage));
+     private final AbstractConfigCell ignoreBlockedRow = cellGroup.appendCell(new ConfigCellTextCheck(NekoConfig.ignoreBlocked, LocaleController.getString("IgnoreBlockedAbout")));
+     private final AbstractConfigCell ignoreBlockedRepliesRow = cellGroup.appendCell(new ConfigCellTextCheck(NaConfig.INSTANCE.getIgnoreBlockedReplies()));
+     private final AbstractConfigCell regexFiltersEnabledRow = cellGroup.appendCell(new ConfigCellTextCheck(NaConfig.INSTANCE.getRegexFiltersEnabled()));
+@@ -514,7 +511,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoXSettingsActivity
+         }
+ 
+         if (!NaConfig.INSTANCE.getShowHiddenFeature().Bool()) {
+-            cellGroup.rows.remove(localPremiumRow);
+             cellGroup.rows.remove(localQuoteColorRow);
+             cellGroup.rows.remove(externalGhostModeRow);
+             cellGroup.rows.remove(enhancedFileLoaderRow);
+@@ -525,7 +521,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoXSettingsActivity
+ 
+             cellGroup.rows.remove(forceCopyRow);
+             cellGroup.rows.remove(disableFlagSecureRow);
+-            cellGroup.rows.remove(hideSponsoredMessageRow);
+             cellGroup.rows.remove(ignoreBlockedRow);
+             cellGroup.rows.remove(ignoreBlockedRepliesRow);
+             cellGroup.rows.remove(regexFiltersEnabledRow);
+@@ -538,14 +533,12 @@ public class NekoExperimentalSettingsActivity extends BaseNekoXSettingsActivity
+             cellGroup.rows.remove(disableSendReadStoriesRow);
+             cellGroup.rows.remove(dividerStory);
+ 
+-            NekoConfig.localPremium.setConfigBool(false);
+             NekoConfig.enhancedFileLoader.setConfigBool(false);
+             ConnectionsManager.updateEnhancedFileLoader();
+             NekoConfig.setGhostMode(false);
+             NaConfig.INSTANCE.getForceCopy().setConfigBool(false);
+             NaConfig.INSTANCE.getDisableFlagSecure().setConfigBool(false);
+             NekoXConfig.disableFlagSecure = false;
+-            NekoConfig.hideSponsoredMessage.setConfigBool(false);
+             NekoConfig.ignoreBlocked.setConfigBool(false);
+             NaConfig.INSTANCE.getIgnoreBlockedReplies().setConfigBool(false);
+             NaConfig.INSTANCE.getRegexFiltersEnabled().setConfigBool(false);
+diff --git a/TMessagesProj/src/test/AndroidManifest.xml b/TMessagesProj/src/test/AndroidManifest.xml
+new file mode 100644
+index 000000000..09917a7f0
+--- /dev/null
++++ b/TMessagesProj/src/test/AndroidManifest.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
++
++    <uses-sdk tools:overrideLibrary="com.google.mlkit.vision.segmentation.subject" />
++
++</manifest>
+diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/PlainTelegramTestApplication.java b/TMessagesProj/src/test/java/org/telegram/messenger/PlainTelegramTestApplication.java
+new file mode 100644
+index 000000000..8bd653ff5
+--- /dev/null
++++ b/TMessagesProj/src/test/java/org/telegram/messenger/PlainTelegramTestApplication.java
+@@ -0,0 +1,16 @@
++package org.telegram.messenger;
++
++import android.app.Application;
++import android.os.Handler;
++import android.os.Looper;
++
++public class PlainTelegramTestApplication extends Application {
++
++    @Override
++    public void onCreate() {
++        super.onCreate();
++        ApplicationLoader.applicationContext = this;
++        ApplicationLoader.applicationHandler = new Handler(Looper.getMainLooper());
++        AndroidUtilities.density = getResources().getDisplayMetrics().density;
++    }
++}
+diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/UserConfigAccountLimitTest.java b/TMessagesProj/src/test/java/org/telegram/messenger/UserConfigAccountLimitTest.java
+index fdd122529..5813494a7 100644
+--- a/TMessagesProj/src/test/java/org/telegram/messenger/UserConfigAccountLimitTest.java
++++ b/TMessagesProj/src/test/java/org/telegram/messenger/UserConfigAccountLimitTest.java
+@@ -19,7 +19,7 @@ import java.lang.reflect.Field;
+ import java.util.concurrent.CopyOnWriteArraySet;
+ 
+ @RunWith(RobolectricTestRunner.class)
+-@Config(application = android.app.Application.class)
++@Config(application = PlainTelegramTestApplication.class)
+ public class UserConfigAccountLimitTest {
+ 
+     private Context context;
+@@ -53,11 +53,11 @@ public class UserConfigAccountLimitTest {
+     }
+ 
+     @Test
+-    public void slotIsAssignedBelowPremiumLimit() {
+-        activateAccounts(UserConfig.MAX_ACCOUNT_PREMIUM_COUNT - 1, true);
++    public void premiumUserObjectStillUsesDefaultAccountLimit() {
++        activateAccounts(UserConfig.MAX_ACCOUNT_DEFAULT_COUNT - 1, true);
+ 
+-        assertEquals(10, UserConfig.getMaxAccountCount());
+-        assertEquals(UserConfig.MAX_ACCOUNT_PREMIUM_COUNT - 1, UserConfig.requestAccountSlot());
++        assertEquals(UserConfig.MAX_ACCOUNT_DEFAULT_COUNT, UserConfig.getMaxAccountCount());
++        assertEquals(UserConfig.MAX_ACCOUNT_DEFAULT_COUNT - 1, UserConfig.requestAccountSlot());
+     }
+ 
+     private void activateAccounts(int count, boolean premium) {
+diff --git a/TMessagesProj/src/test/java/org/telegram/ui/Components/FilterTabsViewTest.java b/TMessagesProj/src/test/java/org/telegram/ui/Components/FilterTabsViewTest.java
+index 8a822cee5..fef605247 100644
+--- a/TMessagesProj/src/test/java/org/telegram/ui/Components/FilterTabsViewTest.java
++++ b/TMessagesProj/src/test/java/org/telegram/ui/Components/FilterTabsViewTest.java
+@@ -10,7 +10,7 @@ import org.robolectric.RobolectricTestRunner;
+ import org.robolectric.annotation.Config;
+ 
+ @RunWith(RobolectricTestRunner.class)
+-@Config(application = android.app.Application.class)
++@Config(application = org.telegram.messenger.PlainTelegramTestApplication.class)
+ public class FilterTabsViewTest {
+     @Test
+     public void getStableIdByTabIdUsesTabIdNotTabPosition() {
+diff --git a/TMessagesProj/src/test/java/org/telegram/ui/Components/InputTextAnimationTest.java b/TMessagesProj/src/test/java/org/telegram/ui/Components/InputTextAnimationTest.java
+index f29cc7993..ba1120176 100644
+--- a/TMessagesProj/src/test/java/org/telegram/ui/Components/InputTextAnimationTest.java
++++ b/TMessagesProj/src/test/java/org/telegram/ui/Components/InputTextAnimationTest.java
+@@ -6,6 +6,7 @@ import android.app.Activity;
+ import android.content.Context;
+ import android.graphics.Bitmap;
+ import android.graphics.Canvas;
++import android.os.Looper;
+ import android.text.Spanned;
+ import android.text.style.StyleSpan;
+ import android.text.method.PasswordTransformationMethod;
+@@ -18,6 +19,7 @@ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.robolectric.Robolectric;
+ import org.robolectric.RobolectricTestRunner;
++import org.robolectric.Shadows;
+ import org.robolectric.annotation.Config;
+ import org.robolectric.annotation.GraphicsMode;
+ import org.telegram.messenger.AndroidUtilities;
+@@ -30,7 +32,7 @@ import xyz.nextalone.nagram.NaConfig;
+ import xyz.nextalone.nagram.ui.Components.InputTextAnimation;
+ 
+ @RunWith(RobolectricTestRunner.class)
+-@Config(application = android.app.Application.class)
++@Config(application = org.telegram.messenger.PlainTelegramTestApplication.class, shadows = ShadowLocaleController.class)
+ @GraphicsMode(GraphicsMode.Mode.NATIVE)
+ public class InputTextAnimationTest {
+     private EditTextEffects view;
+@@ -110,6 +112,8 @@ public class InputTextAnimationTest {
+     }
+ 
+     private void layout() {
++        Shadows.shadowOf(Looper.getMainLooper()).idle();
++        view.requestLayout();
+         view.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                 View.MeasureSpec.makeMeasureSpec(160, View.MeasureSpec.EXACTLY));
+         view.layout(0, 0, 400, 160);
+diff --git a/TMessagesProj/src/test/java/org/telegram/ui/Components/ShadowLocaleController.java b/TMessagesProj/src/test/java/org/telegram/ui/Components/ShadowLocaleController.java
+new file mode 100644
+index 000000000..94573fa6b
+--- /dev/null
++++ b/TMessagesProj/src/test/java/org/telegram/ui/Components/ShadowLocaleController.java
+@@ -0,0 +1,14 @@
++package org.telegram.ui.Components;
++
++import org.robolectric.RuntimeEnvironment;
++import org.robolectric.annotation.Implementation;
++import org.robolectric.annotation.Implements;
++import org.telegram.messenger.LocaleController;
++
++@Implements(LocaleController.class)
++public class ShadowLocaleController {
++    @Implementation
++    public static String getString(int res) {
++        return RuntimeEnvironment.getApplication().getString(res);
++    }
++}
+diff --git a/TMessagesProj/src/test/java/tw/nekomimi/nekogram/cc/OpenCCTest.kt b/TMessagesProj/src/test/java/tw/nekomimi/nekogram/cc/OpenCCTest.kt
+index 8dee8828d..46315d8c9 100644
+--- a/TMessagesProj/src/test/java/tw/nekomimi/nekogram/cc/OpenCCTest.kt
++++ b/TMessagesProj/src/test/java/tw/nekomimi/nekogram/cc/OpenCCTest.kt
+@@ -1,27 +1,26 @@
+ package tw.nekomimi.nekogram.cc
+ 
++import android.content.Context
++import androidx.test.core.app.ApplicationProvider
++import org.junit.Assert.assertEquals
++import org.junit.Before
+ import org.junit.Test
+ import org.junit.runner.RunWith
+ import org.robolectric.RobolectricTestRunner
+-import java.io.File
++import org.robolectric.annotation.Config
++import org.telegram.messenger.ApplicationLoader
+ 
+ @RunWith(RobolectricTestRunner::class)
++@Config(application = org.telegram.messenger.PlainTelegramTestApplication::class)
+ class OpenCCTest {
+ 
+-    @Test
+-    fun ccTest() {
+-
+-        File("src/main/res/values-zh-rTW/strings_neko.xml").writeText(
+-                CCConverter.get(CCTarget.TT)
+-                        .convert(File("src/main/res/values-zh-rCN/strings_neko.xml").readText())
+-        )
+-
+-        File("src/main/res/values-zh-rTW/strings_nekox.xml").writeText(
+-                CCConverter.get(CCTarget.TT)
+-                        .convert(File("src/main/res/values-zh-rCN/strings_nekox.xml").readText())
+-        )
+-
+-
++    @Before
++    fun setUp() {
++        ApplicationLoader.applicationContext = ApplicationProvider.getApplicationContext<Context>()
+     }
+ 
+-}
+\ No newline at end of file
++    @Test
++    fun simplifiedChineseConvertsToTraditionalTaiwanese() {
++        assertEquals("頭髮", CCConverter.get(CCTarget.TT).convert("头发"))
++    }
++}
+diff --git a/TMessagesProj/src/test/java/tw/nekomimi/nekogram/utils/DnsFactoryTest.kt b/TMessagesProj/src/test/java/tw/nekomimi/nekogram/utils/DnsFactoryTest.kt
+index dde30117d..4492a4a25 100644
+--- a/TMessagesProj/src/test/java/tw/nekomimi/nekogram/utils/DnsFactoryTest.kt
++++ b/TMessagesProj/src/test/java/tw/nekomimi/nekogram/utils/DnsFactoryTest.kt
+@@ -1,21 +1,40 @@
+ package tw.nekomimi.nekogram.utils
+ 
+-import junit.framework.TestCase
++import android.content.Context
++import androidx.test.core.app.ApplicationProvider
++import org.junit.After
++import org.junit.Assert.assertTrue
++import org.junit.Before
+ import org.junit.Test
+ import org.junit.runner.RunWith
+ import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++import org.telegram.messenger.ApplicationLoader
++import tw.nekomimi.nekogram.NekoConfig
+ 
+ @RunWith(RobolectricTestRunner::class)
++@Config(application = org.telegram.messenger.PlainTelegramTestApplication::class)
+ class DnsFactoryTest {
+ 
+-    @Test
+-    fun testDns() {
+-
+-        val result = DnsFactory.lookup("google.com")
++    private var originalUseSystemDns = false
+ 
+-        println(result.joinToString("\n"))
++    @Before
++    fun setUp() {
++        ApplicationLoader.applicationContext = ApplicationProvider.getApplicationContext<Context>()
++        originalUseSystemDns = NekoConfig.useSystemDNS.Bool()
++        NekoConfig.useSystemDNS.changed(true)
++    }
+ 
++    @After
++    fun tearDown() {
++        NekoConfig.useSystemDNS.changed(originalUseSystemDns)
+     }
+ 
++    @Test
++    fun lookupResolvesLocalhostToLoopback() {
++        val result = DnsFactory.lookup("localhost")
+ 
+-}
+\ No newline at end of file
++        assertTrue("localhost should resolve to at least one address", result.isNotEmpty())
++        assertTrue("all localhost results should be loopback addresses", result.all { it.isLoopbackAddress })
++    }
++}
